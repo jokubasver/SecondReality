@@ -115,9 +115,12 @@ super:	move.w	#0x2700,sr
 resload:
 	bra.w	r_bad			| 0 Install
 	bra.w	r_abort			| 4 Abort
-	.rept	6
-	bra.w	r_bad			| 8..28
-	.endr
+	bra.w	r_bad			| 8 LoadFile
+	bra.w	r_bad			| 12 SaveFile
+	bra.w	r_setcacr		| 16 SetCACR
+	bra.w	r_bad			| 20
+	bra.w	r_bad			| 24
+	bra.w	r_bad			| 28
 	bra.w	r_flush			| 32 FlushCache
 	bra.w	r_bad			| 36 GetFileSize
 	bra.w	r_disk			| 40 DiskLoad
@@ -129,6 +132,21 @@ resload:
 	.endr
 
 r_rts:	rts
+| SetCACR: only the instruction cache bit (68020/030 CACR bit 0)
+r_setcacr:
+	movem.l	d1-d2,-(sp)
+	.word	0x4e7a,0x2002		| movec cacr,d2
+	move.l	d2,-(sp)
+	not.l	d1
+	and.l	d1,d2			| clear the changed bits
+	not.l	d1
+	and.l	d1,d0
+	or.l	d0,d2
+	or.w	#0x0008,d2		| clear the instruction cache
+	.word	0x4e7b,0x2002		| movec d2,cacr
+	move.l	(sp)+,d0		| old
+	movem.l	(sp)+,d1-d2
+	rts
 | Control: CUSTOM1_GET answers WHD_CUSTOM1 (set when building the test disk)
 r_control:
 	move.l	a0,-(sp)

@@ -8,6 +8,7 @@
 	.equ	ADF_SIZE, 901120
 	.equ	FASTPOOL, 0x58000		| after the images: a fast copy of the music bank
 	.equ	resload_Abort, 4
+	.equ	resload_SetCACR, 16
 	.equ	resload_FlushCache, 32
 	.equ	resload_DiskLoad, 40
 	.equ	resload_Control, 52
@@ -71,6 +72,12 @@ start:
 1:	move.l	(a0)+,(a1)+
 	dbf	d0,1b
 	jsr	resload_FlushCache(a2)
+	| instruction cache on (WHDLoad starts with the caches off for BaseMem;
+	| the data cache stays off: the blitter and disk DMA write chip memory
+	| behind its back)
+	moveq	#1,d0			| CACRF_EnableI
+	move.l	d0,d1
+	jsr	resload_SetCACR(a2)
 	lea	tags(pc),a0
 	jsr	resload_Control(a2)
 	move.l	a3,a0
