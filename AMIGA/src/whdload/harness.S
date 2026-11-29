@@ -134,7 +134,7 @@ r_control:
 	move.l	a0,-(sp)
 1:	tst.l	(a0)
 	beq.s	3f
-	cmp.l	#0x8f000008,(a0)
+	cmp.l	#0x88000007,(a0)
 	bne.s	2f
 	move.l	#WHD_CUSTOM1,4(a0)
 2:	addq.l	#8,a0

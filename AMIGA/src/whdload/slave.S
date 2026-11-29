@@ -11,7 +11,7 @@
 	.equ	resload_FlushCache, 32
 	.equ	resload_DiskLoad, 40
 	.equ	resload_Control, 52
-	.equ	WHDLTAG_CUSTOM1_GET, 0x8f000008
+	.equ	WHDLTAG_CUSTOM1_GET, 0x88000007	| TAG_USER+$8000000 + 7 (whdload.i)
 
 	.text
 base:
