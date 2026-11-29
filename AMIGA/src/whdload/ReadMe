@@ -26,8 +26,7 @@ tooltype CUSTOM1):
                             68040/060, fast 68030)
   8 voices 8.3 kHz          the same at a lower rate, for slower
                             accelerators (CUSTOM1=2)
-Holding the left mouse button while the demo starts also selects 8 voices
-at 16.5 kHz.  With 8 voices the mixer works from a copy of the samples in
+With 8 voices the mixer works from a copy of the samples in
 fast memory (part of the memory the slave asks WHDLoad for).
 
 Quit with F10 at any time (or the quit key set in WHDLoad); the demo also
