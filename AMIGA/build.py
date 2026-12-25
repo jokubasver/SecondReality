@@ -96,7 +96,9 @@ def build_kernel(defs):
             ('start.S', 'kernel.c', 'loader.c', 'music.c', 'lib.c', 'sintab.c', 'demo.c', 'panic.c', 'gfx.c', 'math.S', 'unlz.S', 'mixer.c', 'mixasm.S')]
     objs = compile_dir(srcs, os.path.join(B, 'obj/kernel'), defs)
     elf = os.path.join(B, 'kernel.elf')
-    run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', '-T', os.path.join(ROOT, 'tools/kernel.ld'), '-o', elf] + objs)
+    run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', ] +
+        ([] if '--release' in sys.argv else ['--defsym=_klimit=0xAC00']) +   # test kernels: 5 KB of stack
+        ['-T', os.path.join(ROOT, 'tools/kernel.ld'), '-o', elf] + objs)
     run([OBJCOPY, '-O', 'binary', elf, os.path.join(B, 'kernel.bin')])
     return elf
 

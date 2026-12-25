@@ -3,10 +3,13 @@
  *
  * Amiga version: the plasma is a copper chunky screen, 40 cells of 8
  * pixels per line written as 12 bit colours into COLOR00, so the 256
- * colour gradients of the original survive.  Like the original, the two
- * plasmas (k and l parameter sets) take alternate lines; the odd lines
- * start 4 pixels later and sample the columns in between, so the 84
- * columns of the original are all there.  Double buffered copper lists.
+ * colour gradients of the original survive.  The original draws its two
+ * plasmas (k and l parameter sets) as a checkerboard of single pixels
+ * that the eye blends; here each cell is the average of both.  A row is
+ * two lines, the second 4 pixels to the side, which softens the cells.
+ * The plasma moves slowly, so an update redraws every other row in the
+ * displayed list; only while it drops down the screen or fades are the
+ * lists double buffered.
  * Palette changes drop the plasma down the screen and fade the next one
  * in, timed by the music as before.
  */
@@ -20,14 +23,16 @@
 #define PTOP 30                         /* top line of the plasma */
 #define HPOS 0x38
 
-void plz_line(const u16 *p1, const s16 *ta, u16 *cop, const s16 *tb,
-              const u16 *p2, const u16 *pal);
+void plz_k(const u16 *p1, const s16 *ta, u16 *buf, const s16 *tb,
+           const u16 *p2, const u16 *pal);
+void plz_l(const u16 *p1, const s16 *ta, u16 *cop, const u16 *buf,
+           const s16 *tb, const u16 *p2, const u16 *pal);
 void cube_main(void);
 
 static u32 *cop[2];
 static u8 *lines[2];                    /* first line slot */
 static int back;                        /* list being drawn */
-static u16 coltab[257], coltab2[257];   /* even lines round down, odd up */
+static u16 coltab[257], coltab2[257];   /* half colours for the k and l plasma */
 static u16 bg = 0xfff;               /* palette colour 0: outside the plasma */
 
 /* plasma parameters (moved every 70 Hz frame by the copper routine) */
@@ -53,17 +58,13 @@ static int fadeneg;                     /* first palette: fades from white */
 static void set_coltab(void)
 {
     int i;
-    /* 6 bit colours to 4 bit: even lines round down, odd lines up, so the
-     * two lines together show the half steps (less banding) */
+    /* half of the 6 bit colours in 4 bits, one table rounded down and the
+     * other to the nearest, so that the sum reaches 15 */
     for (i = 0; i < 256; i++) {
         const u16 *f = fade + i * 3;
         int r = (f[0] >> 8) & 63, g = (f[1] >> 8) & 63, b = (f[2] >> 8) & 63;
-        int r2 = (r + 2) >> 2, g2 = (g + 2) >> 2, b2 = (b + 2) >> 2;
-        coltab[i] = ((r >> 2) << 8) | ((g >> 2) << 4) | (b >> 2);
-        if (r2 > 15) r2 = 15;
-        if (g2 > 15) g2 = 15;
-        if (b2 > 15) b2 = 15;
-        coltab2[i] = (r2 << 8) | (g2 << 4) | b2;
+        coltab[i] = ((r >> 3) << 8) | ((g >> 3) << 4) | (b >> 3);
+        coltab2[i] = (((r + 4) >> 3) << 8) | (((g + 4) >> 3) << 4) | ((b + 4) >> 3);
     }
     coltab[256] = coltab[0];
     coltab2[256] = coltab2[0];
@@ -88,7 +89,7 @@ static void tick70(void)
     cop_drop++;
     if (cop_drop <= 64) {
         int c = cop_drop;
-        top = (c * c / 4 * 43 / 128 + 60) / 2;
+        top = ((c * c / 4 * 43 / 128 + 60) / 2) & ~1;    /* whole rows */
         return;
     }
     /* the fade ends after step 96 (or 255 for the first palette, which
@@ -104,28 +105,24 @@ static void tick70(void)
     newpal = 1;
 }
 
-/* both plasmas into the hidden list: even lines k (columns 0, 2, ..),
- * odd lines l (columns 1, 3, .., 4 pixels later) */
-static void draw(void)
+/* one row (two lines): y = line of the original (280 lines), sampled in the
+ * middle of the two staggered cells (column 2x + 1.5 of the original) */
+static void row(int y, u16 *ln)
+{
+    static u16 buf[40];
+    int R = k2 + y + 320, S2 = k3 + 2 * y + 320, Q = k4 + y;
+    plz_k(pw + ((k1 + 10 * R) & 4095), ta + R - 6, buf, tb + Q + 72, pw + S2 + Q / 12, coltab);
+    R = l2 + y + 320; S2 = l3 + 2 * y + 320; Q = l4 + y;
+    plz_l(pw + ((l1 + 10 * R) & 4095), ta + R - 6, ln, buf, tb + Q + 72, pw + S2 + Q / 12, coltab2);
+}
+
+/* the blend of both plasmas into list k, every step'th row from first */
+static void draw(int k, int first, int step)
 {
     int l;
-    u8 *ln = lines[back] + top * LSLOT;
-    for (l = top; l < top + PLINES && l < NLINES; l++, ln += LSLOT) {
-        int y = 2 * (l - top), R, S2, Q;
-        /* The original shows the k and l plasmas on alternate lines of
-         * its 400 line mode, where the eye blends them; on 200 lines they
-         * comb, so the k plasma is shown on all lines (the odd ones 4
-         * pixels later, at the columns in between). */
-        R = k2 + y + 320;
-        S2 = k3 + 2 * y + 320;
-        Q = k4 + y;
-        if (!(l & 1))
-            plz_line(pw + ((k1 + 10 * R) & 4095), ta + R, (u16 *)ln,
-                     tb + Q, pw + S2 + Q / 12, coltab);
-        else
-            plz_line(pw + ((k1 + 10 * R) & 4095), ta + R - 4, (u16 *)ln,
-                     tb + Q + 48, pw + S2 + Q / 12, coltab2);
-    }
+    u8 *ln = lines[k] + (top + 2 * first) * LSLOT;
+    for (l = top + 2 * first; l < top + PLINES && l < NLINES; l += 2 * step, ln += 2 * step * LSLOT)
+        row(2 * (l - top) + 1, (u16 *)ln);
 }
 
 static void clear_lines(int a, int b)
@@ -159,7 +156,7 @@ static void set_bg(u16 c)
 void part_main(void)
 {
     u32 *c;
-    int i, k, ttptr = 0, oldtop = PTOP;
+    int i, k, ttptr = 0, oldtop = PTOP, first = 0, full = 2;
     u32 t0, ph = 0;
     for (k = 0; k < 2; k++) {
         cop[k] = k_alloc(32 * 4 + NLINES * LSLOT + 16);
@@ -189,7 +186,7 @@ void part_main(void)
     }
     /* the zoomer ended on white */
     for (i = 0; i < 257; i++)
-        coltab[i] = coltab2[i] = 0xfff;
+        coltab[i] = 0x777, coltab2[i] = 0x888;
     k_set_copper(cop[0]);
     back = 1;
     while (!k_exit() && k_mus_plus() < 0 && !k_mus_after(62, 0))
@@ -201,7 +198,6 @@ void part_main(void)
     fadeneg = 1;
     cop_drop = 128;
     curpal = 1;
-    set_coltab();
     t0 = k_frames;
     for (;;) {
         u32 now;
@@ -227,29 +223,25 @@ void part_main(void)
         if (newpal) {
             set_coltab();
             newpal = 0;
-            if (coltab[0] != bg)
-                set_bg(coltab[0]);
+            full = 1;                   /* no stripes of old and new colours */
+            if (coltab[0] + coltab2[0] != bg)
+                set_bg(coltab[0] + coltab2[0]);
         }
         if (top > oldtop)
             clear_lines(oldtop, top);
         if (top < oldtop)
             clear_lines(PTOP + PLINES, NLINES);
-#ifdef V3PROF
-        {
-            /* overlay: draw time in raster lines (16 update average) */
-            extern volatile u32 k_dbg_val;
-            static u32 acc, n;
-            u32 f0 = k_frames, a = (*(volatile u32 *)0xdff004 >> 8) & 0x1ff, b;
-            draw();
-            b = (*(volatile u32 *)0xdff004 >> 8) & 0x1ff;
-            acc += (k_frames - f0) * 313 + b - a;
-            if (++n == 16) { k_dbg_val = acc / 16; acc = n = 0; }
+        if (top != oldtop)
+            full = 2;                   /* the whole picture into both lists */
+        if (full) {
+            full--;
+            draw(back, 0, 1);
+            k_set_copper(cop[back]);
+            back ^= 1;
+        } else {
+            draw(back ^ 1, first, 2);
+            first ^= 1;
         }
-#else
-        draw();
-#endif
-        k_set_copper(cop[back]);
-        back ^= 1;
         oldtop = top;
         k_waitvbl();
     }
