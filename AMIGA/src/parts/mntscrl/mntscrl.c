@@ -1,7 +1,11 @@
 /*
  * MNTSCRL - text scrolling over the mountain landscape (FOREST/READ2.PAS,
- * Trug).  The text lights up the landscape where it lies on it; three
- * mapping tables each refresh a third of the text pixels per frame.
+ * Trug).  The text lights up the landscape where it lies on it.
+ *
+ * The original draws a third of the text's pixels per frame, from three
+ * tables; it moves on after all three.  Here there is code for each cell of
+ * the text that flips its pixels in the highlight plane, run for the cells
+ * that change, so the whole text moves at once.
  */
 #include "kernel.h"
 #include "mntscrl_data.h"
@@ -11,7 +15,13 @@
 #define LINE0 0x48
 #define VEKE 2800
 
-void mnt_draw(const u16 *map, const u32 *newc, const u32 *oldc, u8 *plane);
+#define COLUMNS 237                 /* of the text on the screen */
+
+void mnt_code(u8 *code, const u8 *counts, const u16 *pixels, u16 *table, u32 *rows, int columns);
+void mnt_draw(const u8 *code, const u16 *table, const u32 *rows, const u32 *newc, const u32 *oldc, u8 *plane);
+
+static u16 table[COLUMNS][32];
+static u32 rows[COLUMNS];
 
 static u8 *scr[2];                  /* one used */
 static u32 *cop[2];
@@ -31,12 +41,11 @@ static void set_pal(int bgl, int hll)    /* fade levels 0..64 */
 
 void part_main(void)
 {
-    static const u16 *const maps[3] = { map0, map1, map2 };
     u32 *c, t0;
     int i, t, b, k, fp = 0, fadeout = 0;
-    /* text position each table was last drawn at, per buffer (only the
-     * changed pixels are drawn); far left = no text yet */
-    int lastk[1][3] = { { -136, -136, -136 } };
+    int last = -136;                /* text position drawn; -136 = no text yet */
+    u8 *code = k_alloc(PIXELS * 4 + CELLS * 2);
+    mnt_code(code, counts, pixels, table[0], rows, COLUMNS);
     for (b = 0; b < 1; b++) {
         scr[b] = k_alloc(PL * 5);
         memcpy(scr[b], bg, PL * 4);
@@ -79,14 +88,9 @@ void part_main(void)
     /* wait for the music */
     while (!k_exit() && k_mus_plus() < 0 && !k_mus_after(42, 0))
         k_waitvbl();
-    /* scroll: phase = 70 Hz frame count, the text moves one pixel every
-     * three phases.  As the original: one table per frame, the text
-     * position kept for a round of three (the tables cover different
-     * screen pixels); only the font pixels that changed since the table
-     * was last drawn are written. */
+    /* scroll: the text moves one pixel every three 70 Hz frames */
     t0 = k_frames;
-    k = 0;
-    for (b = 0;; b = b == 2 ? 0 : b + 1) {
+    for (;;) {
         int ph = (k_frames - t0) * 7 / 5;
         if (k_exit() || ph >= VEKE) break;
         if (k_mus_plus() == -11) fadeout = 1;
@@ -95,10 +99,10 @@ void part_main(void)
             if (fp >= 64) break;
             set_pal(64 - fp, 64 - fp);
         }
-        if (b == 0)
-            k = ph / 3;
-        mnt_draw(maps[b], tcols + k + 136, tcols + lastk[0][b] + 136, scr[0] + 4 * PL);
-        lastk[0][b] = k;
+        k = ph / 3;
+        if (k != last)
+            mnt_draw(code, table[0], rows, tcols + k + 136, tcols + last + 136, scr[0] + 4 * PL);
+        last = k;
         k_waitvbl();
     }
     set_pal(0, 0);

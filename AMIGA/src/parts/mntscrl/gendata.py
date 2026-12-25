@@ -51,31 +51,26 @@ cols = [0] * 240 + txt[:640]
 cols += [cols[-1]] * (SW - len(cols))
 H.array('tcols', cols, 'u32')
 H.define('SW', SW)
-# mapping tables, per text column x (0..236): the byte length of its
-# entries, their number - 1, then the entries (row y, 2 * count, count
-# words of byte offset << 3 | bit)
+# The landscape's pixels for each pixel of the text, from the original's
+# three tables (each of them had a third of the pixels, one was drawn per
+# frame): per column x (0..236) and row y (0..30) of the text the number of
+# pixels, then for each its byte offset << 3 | 7 - bit's column
+cell = [[] for i in range(237 * 31)]
+seen = set()
 for t in range(3):
     m = open(os.path.join(R, 'POS%d.DAT' % (t + 1)), 'rb').read()
     p = 0
-    ent = [[] for x in range(237)]
     for i in range(237 * 31):
         n = struct.unpack_from('<H', m, p)[0]
-        p += 2
-        if n:
-            e = [i // 237, 2 * n]
-            for k in range(n):
-                o = struct.unpack_from('<H', m, p + 2 * k)[0]
-                x, y = o % 320, o // 320
-                e.append(((y * 40 + (x >> 3)) << 3) | (7 - (x & 7)))
-            ent[i % 237] += e
-        p += 2 * n
-    words = []
-    for x, e in enumerate(ent):
-        cnt = 0
-        j = 0
-        while j < len(e):
-            cnt += 1
-            j += 2 + e[j + 1] // 2
-        words += [2 * len(e), cnt - 1] + e if e else [0, 0xffff]
-    H.array('map%d' % t, words, 'u16')
+        for k in range(n):
+            o = struct.unpack_from('<H', m, p + 2 + 2 * k)[0]
+            if o not in seen:
+                seen.add(o)
+                cell[i % 237 * 31 + i // 237].append(o // 320 * 320 + o % 320 // 8 * 8 + 7 - o % 8)
+        p += 2 + 2 * n
+H.array('counts', [len(c) for c in cell], 'u8')
+H.array('pixels', [v for c in cell for v in sorted(c)], 'u16')
+H.define('CELLS', sum(1 for c in cell if c))
+H.define('PIXELS', len(seen))
 H.write(out)
+print('MNTSCRL: %d cells, %d pixels' % (sum(1 for c in cell if c), len(seen)))
