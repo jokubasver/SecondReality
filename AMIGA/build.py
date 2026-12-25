@@ -131,8 +131,13 @@ def build_part(name, defs):
     os.makedirs(os.path.dirname(elf), exist_ok=True)
     run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', '-q', '-T', os.path.join(ROOT, 'tools/part.ld'), '-R', os.path.join(B, 'kernel.elf'),
          '-o', elf] + objs)
-    run([sys.executable, os.path.join(ROOT, 'tools/mkpart.py'), elf,
-         os.path.join(B, 'parts', name + '.prt')], stdout=subprocess.DEVNULL)
+    # keep the old file (and so its packed version) when nothing changed
+    prt = os.path.join(B, 'parts', name + '.prt')
+    run([sys.executable, os.path.join(ROOT, 'tools/mkpart.py'), elf, prt + '.new'], stdout=subprocess.DEVNULL)
+    if os.path.exists(prt) and open(prt, 'rb').read() == open(prt + '.new', 'rb').read():
+        os.remove(prt + '.new')
+    else:
+        os.replace(prt + '.new', prt)
 
 
 def pack(name, path, mode):
