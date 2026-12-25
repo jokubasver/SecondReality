@@ -91,8 +91,9 @@ static void tick70(void)
         top = (c * c / 4 * 43 / 128 + 60) / 2;
         return;
     }
-    if (cop_drop >= 256) { cop_drop = 0; return; }
-    if (cop_drop < 128 && cop_drop > 64 + 32) return;
+    /* the fade ends after step 96 (or 255 for the first palette, which
+     * starts at 128): running on to 255 wrapped every colour around */
+    if (cop_drop >= 256 || (cop_drop < 128 && cop_drop > 64 + 32)) { cop_drop = 0; return; }
     if (cop_drop == 65) {
         top = NLINES;                   /* hidden for a frame */
         k1 = ik[0]; k2 = ik[1]; k3 = ik[2]; k4 = ik[3];
