@@ -241,3 +241,111 @@ va_lines:
 	bne.s	9b
 	movem.l	(sp)+,d2-d7/a2-a6
 	rts
+
+| void va_draw(const struct va_edge *e, int n, const struct va_pt *p,
+|              u8 *planes, const struct va_scr *t)
+|   va_edges and va_lines in one: draws n >= 0 edges and works out each line
+|   while the blitter still draws the one before.
+	.globl	va_draw
+va_draw:
+	movem.l	d2-d7/a2-a6,-(sp)
+	move.l	48(sp),a0
+	move.l	52(sp),d7
+	movem.l	56(sp),a1/a4/a5
+	lea	512(a5),a3
+	lea	0xdff000,a6
+	subq.w	#1,d7
+	bmi	9f
+1:	movem.w	(a0)+,d0-d2		| two points, planes
+	moveq	#0,d3
+	moveq	#0,d5
+	move.w	0(a1,d0.w),d4		| x0
+	move.b	2(a1,d0.w),d3		| y0
+	move.w	0(a1,d1.w),d6		| x1
+	move.b	2(a1,d1.w),d5		| y1
+	lsr.w	#7,d4
+	lsr.w	#7,d6
+	sub.w	d3,d5
+	beq	8f			| level: no dots
+	bpl.s	2f
+	add.w	d5,d3
+	neg.w	d5
+	exg	d4,d6
+2:	sub.w	d4,d6			| to the right: columns
+	add.w	d3,d3
+	move.w	0(a5,d3.w),d3
+	add.w	d4,d4
+	add.w	d4,d4
+	move.l	0(a3,d4.w),d0		| BLTCON0, byte of the row
+	add.w	d0,d3
+	lea	0(a4,d3.w),a2
+	tst.w	d6
+	bmi.s	3f
+	cmp.w	d5,d6
+	bge.s	4f
+	move.w	#0x03,d0		| mostly down
+	bra.s	5f
+3:	neg.w	d6
+	cmp.w	d5,d6
+	bge.s	3f
+	move.w	#0x0b,d0		| mostly down, to the left
+5:	| d5 = rows > d6 = columns
+	add.w	d6,d6
+	move.w	d6,d4
+	add.w	d4,d4
+	swap	d4			| BLTBMOD = 4 dx
+	sub.w	d5,d6			| 2 dx - dy
+	bpl.s	2f
+	or.w	#0x40,d0
+2:	add.w	d6,d6
+	move.w	d6,d3			| BLTAPTL = 4 dx - 2 dy
+	sub.w	d5,d6
+	sub.w	d5,d6
+	move.w	d6,d4			| BLTAMOD = 4 dx - 4 dy
+	lsl.w	#6,d5
+	addq.w	#2,d5			| BLTSIZE
+	bra.s	6f
+3:	move.w	#0x17,d0		| mostly left
+	bra.s	5f
+4:	move.w	#0x13,d0		| mostly right
+5:	| d6 = columns >= d5 = rows
+	move.w	d5,d3
+	sub.w	d6,d3			| dy - dx <= 0
+	beq.s	2f
+	or.w	#0x40,d0
+2:	add.w	d3,d3
+	add.w	d3,d3			| BLTAPTL, as in va_edges
+	add.w	d5,d5
+	add.w	d5,d5
+	move.w	d5,d4
+	swap	d4			| BLTBMOD = 4 dy
+	move.w	d3,d4			| BLTAMOD = 4 dy - 4 dx
+	lsl.w	#6,d6
+	addq.w	#2,d6
+	move.w	d6,d5			| BLTSIZE
+6:	lsr.w	#1,d2
+	bcs.s	3f
+2:	lea	40(a2),a2		| first plane of the edge
+	lsr.w	#1,d2
+	bcc.s	2b
+3:	btst	#6,DMACONR(a6)
+	bne.s	3b
+	move.l	d4,BLTBMOD(a6)
+4:	move.l	d0,BLTCON0(a6)		| (the blitter changes them)
+	move.l	a2,BLTCPT(a6)
+	move.w	d3,BLTAPTL(a6)
+	move.l	a2,BLTDPT(a6)
+	move.w	d5,BLTSIZE(a6)
+	tst.w	d2
+	beq.s	8f
+2:	lea	40(a2),a2		| next plane
+	lsr.w	#1,d2
+	bcc.s	2b
+7:	btst	#6,DMACONR(a6)
+	bne.s	7b
+	bra.s	4b
+8:	dbra	d7,1b
+9:	btst	#6,DMACONR(a6)
+	bne.s	9b
+	movem.l	(sp)+,d2-d7/a2-a6
+	rts

@@ -41,6 +41,7 @@ void va_points(struct va_pt *p, int n, int adv);
 const u8 *va_moves(const u8 *s, struct va_pt *p, u16 *way, int n, const struct va_tab *t);
 u16 *va_edges(const struct va_edge *e, int n, const struct va_pt *p, u16 *list, const struct va_scr *t);
 void va_lines(const u16 *list, const u16 *end, u8 *planes);
+void va_draw(const struct va_edge *e, int n, const struct va_pt *p, u8 *planes, const struct va_scr *t);
 
 u8 *va_buf[3];
 u32 *va_cop[3];
@@ -403,13 +404,16 @@ static void prof_mark(int n)
 
 int va_frame(void)
 {
-    int b = n_drawn % 3, i;
+    int b = n_drawn % 3, i, ahead;
     u16 *end = list;
     prof_mark(0);
     if (!advance(next_field(step)))
         return 0;
     prof_mark(1);
-    if (nedge)
+    /* while the last picture is still being filled the CPU can prepare the
+     * lines; else it does so between them */
+    ahead = nedge && q_busy;
+    if (ahead)
         end = va_edges(edge, nedge, pt, list, &scr);
     prof_mark(2);
     wait_queue();
@@ -422,7 +426,10 @@ int va_frame(void)
     BLTCMOD = stride;
     BLTDMOD = stride;
     BLTAPT = 0;
-    va_lines(list, end, va_buf[b]);
+    if (ahead)
+        va_lines(list, end, va_buf[b]);
+    else
+        va_draw(edge, nedge, pt, va_buf[b], &scr);
     prof_mark(4);
 #ifdef VAPROF
     if (n_drawn < PROFN) {

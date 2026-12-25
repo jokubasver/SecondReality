@@ -15,6 +15,8 @@
  * blits run by the blitter's interrupt keep both busy.
  */
 #include "kernel.h"
+#include "../../common/blitq.h"
+#include "../../common/valine.h"
 #include "cube_data.h"
 
 #define LINE0 0x48
@@ -37,13 +39,6 @@ void cube_tex(u32 *dst, const s16 *wave, const u32 *shade);
 void cube_edge(s16 *end, int rows, int x, int u, int v, int dx, int du, int dv, int odd);
 void cube_face(const struct face *f);
 
-/* the line drawer of the vector animations (vecasm.S) */
-struct va_pt { u32 pos, speed; };
-struct va_edge { s16 a, b, planes; };
-struct va_scr { u16 row[256]; u32 column[320]; };
-u16 *va_edges(const struct va_edge *e, int n, const struct va_pt *p, u16 *list, const struct va_scr *t);
-void va_lines(const u16 *list, const u16 *end, u8 *planes);
-
 /* corners, colour */
 static const s8 faces[6][5] = {
     {1, 2, 3, 0, 0}, {7, 6, 5, 4, 0}, {0, 4, 5, 1, 1},
@@ -64,93 +59,12 @@ static s16 edges[2][CROWS][3];
 static s16 rec[256];                    /* 32768 / n */
 static u8 *tex;
 
-struct rect { s16 x, w, y, h; };        /* words, rows */
 static struct { u32 *cop; u16 *col; u8 *shade, *face; struct rect used[2]; } scr[3];
 static u8 *chunky[2];
 
-static inline s16 divs16(s32 a, s16 b)
-{
-    __asm__("divs.w %1,%0" : "+d"(a) : "d"(b) : "cc");
-    return a;
-}
-
 /* ------------------------------------------------ blits in the background */
-struct blit { u16 con0, con1, mask, c; u32 a, b, d; u16 amod, bmod, dmod, size; s16 ready, after; };
 static struct blit collect[2][3][2][3]; /* chunky, buffer, part of the rows, plane */
-#define NBLIT 32
-static struct blit *q[NBLIT];
 static struct blit other[3][5];         /* by buffer: fill, clear, ready */
-static volatile u16 q_head, q_tail;
-static volatile u8 q_busy, stalled;
-static volatile s16 n_set, n_shown;     /* pictures handed to the copper, on the screen */
-static volatile u8 late;
-
-static void blit_next(void)
-{
-    while (q_head != q_tail) {
-        struct blit *b = q[q_tail & (NBLIT - 1)];
-        if (b->after > n_shown) {       /* an older picture is still in there */
-            stalled = 1;
-            return;
-        }
-        q_tail++;
-        if (b->ready >= 0) {
-            /* in a blank that has begun the copper has the old list */
-            late = (INTREQR & INTF_VERTB) != 0;
-            k_set_copper(scr[b - other[0] < 5 ? 0 : b - other[1] < 5 ? 1 : 2].cop);
-            n_set = b->ready;
-            continue;
-        }
-        BLTCON0 = b->con0;
-        BLTCON1 = b->con1;
-        BLTAFWM = b->mask;
-        BLTALWM = b->mask;
-        BLTCDAT = b->c;
-        BLTAPT = b->a;
-        BLTBPT = b->b;
-        BLTDPT = b->d;
-        BLTAMOD = b->amod;
-        BLTBMOD = b->bmod;
-        BLTDMOD = b->dmod;
-        BLTSIZE = b->size;
-        return;
-    }
-    q_busy = 0;
-}
-
-static void blit_done(void)
-{
-    /* (a late request of the last line must not start the next one) */
-    if (q_busy && !stalled && !(DMACONR & DMAF_BLTDONE))
-        blit_next();
-}
-
-static void vbl(void)
-{
-    if (late) {
-        late = 0;
-        return;
-    }
-    if (n_shown == n_set)
-        return;
-#ifdef FPSSTAT
-    {
-        static u32 last;
-        k_stat(k_frames - last);
-        last = k_frames;
-    }
-#endif
-    n_shown = n_set;
-    if (stalled) {
-        stalled = 0;
-        blit_next();
-    }
-}
-
-static inline void put(struct blit *b)
-{
-    q[q_head++ & (NBLIT - 1)] = b;
-}
 
 /* A row of texels is longs with the pixels of planes 1, 5, 3, -: the words
  * of a plane are the bytes of two of them.  d = a & mask | the other half of
@@ -158,7 +72,6 @@ static inline void put(struct blit *b)
 static void merge(struct blit *t, u32 a, u32 b, u32 d, int back)
 {
     int n = SEG * 20;
-    t->ready = -1;
     t->after = -32768;
     t->con0 = 0x0df8;
     t->con1 = 8 << 12 | back;
@@ -189,13 +102,8 @@ static void make_blits(void)
                 merge(t + 1, c + 2, c + 6, d + SHADE, 0);
                 merge(t + 2, c + 4, c, d + 2 * SHADE, 2);
             }
-        for (i = 0; i < 5; i++) {
-            struct blit *t = &other[b][i];
-            t->ready = t->after = -32768;
-            t->mask = 0xffff;
-            t->con0 = i < 2 ? 0x09f0 : 0x0100;
-            t->con1 = i < 2 ? 0x0012 : 0;       /* exclusive fill, backwards */
-        }
+        other[b][4].cop = scr[b].cop;
+        other[b][4].after = -32768;
     }
 }
 
@@ -206,48 +114,26 @@ static void finish(int n, int b, const struct rect *box, int r0, int r1)
     int i, p;
     struct blit *t = other[b];
     for (i = 0; i < 2; i++, box++, t++) {
-        u32 a;
         scr[b].used[i] = *box;
         if (box->h <= 0) continue;
-        a = (u32)scr[b].face + mulu16(box->y, 80) + i * 40 + box->x * 2;
-        t[2].d = a;                             /* (to clear it later) */
-        t[2].dmod = t->amod = t->dmod = 80 - 2 * box->w;
-        t[2].size = t->size = box->h << 6 | box->w;
-        t->a = t->d = a + mulu16(box->h - 1, 80) + box->w * 2 - 2;
-        put(t);
+        bq_area(t, t + 2, (u32)scr[b].face + i * 40, 80, box);
+        bq_put(t);
     }
     for (i = 0; i < 2; i++)
         if (r0 < (i + 1) * SEG && r1 > i * SEG)
             for (p = 0; p < 3; p++)
-                put(&collect[n & 1][b][i][p]);
+                bq_put(&collect[n & 1][b][i][p]);
     t = &other[b][4];
-    t->ready = n;
-    put(t);
+    t->n = n;
+    bq_put(t);
     b = b == 2 ? 0 : b + 1;
     for (i = 0; i < 2; i++)
         if (scr[b].used[i].h > 0) {
             t = &other[b][2 + i];
             t->after = n - 1;
-            put(t);
+            bq_put(t);
         }
-    INTREQ = INTF_BLIT;
-    INTREQ = INTF_BLIT;
-    INTENA = INTF_SETCLR | INTF_BLIT;
-    k_set_ipl(3);
-    if (!q_busy) {
-        q_busy = 1;
-        stalled = 0;
-        blit_next();
-    }
-    k_set_ipl(0);
-}
-
-static void wait_queue(void)
-{
-    while (q_busy)
-        ;
-    INTENA = INTF_BLIT;
-    k_wait_blitter();
+    bq_go();
 }
 
 /* --------------------------------------------------------------- geometry */
@@ -303,15 +189,15 @@ static int poly(const s8 *f, u8 *to, const u8 *tx0, int *top)
         dx = px[f[d]] - px[f[s]];
         du = txt[d][0] - txt[s][0];
         dv = txt[d][1] - txt[s][1];
-        x = px[f[s]] * 32 + divs16(muls16(t, dx) << 5, dy);
+        x = px[f[s]] * 32 + va_div(muls16(t, dx) << 5, dy);
         u = txt[s][0];
         v = txt[s][1];
-        if (du) u += divs16(muls16(t, du), dy);
-        if (dv) v += divs16(muls16(t, dv), dy);
+        if (du) u += va_div(muls16(t, du), dy);
+        if (dv) v += va_div(muls16(t, dv), dy);
         if (dy >= 4) {
-            sx = divs16(muls16(dx, 96), dy);
-            if (du) su = divs16(muls16(du, 3), dy);
-            if (dv) sv = divs16(muls16(dv, 3), dy);
+            sx = va_div(muls16(dx, 96), dy);
+            if (du) su = va_div(muls16(du, 3), dy);
+            if (dv) sv = va_div(muls16(dv, 3), dy);
         }
         cube_edge(edges[right][b], n, x, u, v, sx, su, sv, (b - 1) & 1);
     }
@@ -339,98 +225,23 @@ static int poly(const s8 *f, u8 *to, const u8 *tx0, int *top)
 }
 
 /* ---------------------------------------------------------------- outlines */
-static struct va_pt lpt[64];
-static struct va_edge ledge[32];
-static int nl;
-
-static void segment(int x0, int y0, int x1, int y1, int planes)
-{
-    if (y0 >= y1) return;
-    lpt[2 * nl].pos = (u32)x0 << 23 | (u32)y0 << 8;
-    lpt[2 * nl + 1].pos = (u32)x1 << 23 | (u32)y1 << 8;
-    ledge[nl].a = nl * 16;
-    ledge[nl].b = nl * 16 + 8;
-    ledge[nl].planes = planes;
-    nl++;
-}
-
-/* a line going down, cut to the screen: what is right of it goes along the
- * border, so every row keeps its dot (the fill starts there; on the left it
- * ends with the row anyway) */
-static void line(int x0, int y0, int x1, int y1, int planes)
-{
-    s16 dx = x1 - x0, dy = y1 - y0;
-    int xa = x0, xb = x1, ya = y0, yb = y1, y;
-    if (y1 <= 0 || y0 >= NF || dy == 0) return;
-    if (y0 < 0) {
-        xa = x0 + divs16(muls16(-y0, dx), dy);
-        ya = 0;
-    }
-    if (y1 > NF) {
-        xb = x0 + divs16(muls16(NF - y0, dx), dy);
-        yb = NF;
-    }
-#define CUT(x) (y0 + divs16(muls16((x) - x0, dy), dx))
-    if (dx < 0) {
-        if (xa > 319) {
-            y = xb > 319 ? yb : CUT(319);
-            if (y > yb) y = yb;
-            if (y < ya) y = ya;
-            segment(319, ya, 319, y, planes);
-            xa = 319;
-            ya = y;
-        }
-        if (xb < 0) {
-            y = xa < 0 ? ya : CUT(0);
-            if (y > yb) y = yb;
-            if (y < ya) y = ya;
-            xb = 0;
-            yb = y;
-        }
-    } else {
-        if (xa < 0) {
-            y = xb < 0 ? yb : CUT(0);
-            if (y > yb) y = yb;
-            if (y < ya) y = ya;
-            xa = 0;
-            ya = y;
-        }
-        if (xb > 319) {
-            y = xa > 319 ? ya : CUT(319);
-            if (y > yb) y = yb;
-            if (y < ya) y = ya;
-            segment(319, y, 319, yb, planes);
-            xb = 319;
-            yb = y;
-        }
-    }
-    segment(xa, ya, xb, yb, planes);
-}
-
 /* the borders of the areas of planes 2 and 4 */
 static void outlines(const u8 *code, u8 *buf, const struct va_scr *sc)
 {
-    static u16 list[32 * 8];
-    u16 *end;
+    static struct va_pt pt[24 * 2];
+    static struct va_edge edge[24];
     int i;
-    nl = 0;
+    va_cpt = pt;
+    va_coff = 0;
+    va_ce = edge;
     for (i = 0; i < 12; i++) {
         const u8 *e = cedges[i];
-        int p = code[e[2]] ^ code[e[3]], a = e[0], b = e[1];
-        if (!p) continue;
-        if (py[a] > py[b]) a = e[1], b = e[0];
-        line(px[a], py[a] >> 1, px[b], py[b] >> 1, p);
+        int p = code[e[2]] ^ code[e[3]];
+        if (p) va_clip(px[e[0]], py[e[0]] >> 1, px[e[1]], py[e[1]] >> 1, p, NF);
     }
-    if (!nl) return;
-    end = va_edges(ledge, nl, lpt, list, sc);
-    BLTAFWM = 0xffff;
-    BLTALWM = 0xffff;
-    BLTADAT = 0x8000;
-    BLTBDAT = 0xffff;
-    BLTCMOD = 80;
-    BLTDMOD = 80;
-    BLTAPT = 0;
-    va_lines(list, end, buf);
+    if (va_ce == edge) return;
+    va_setup(80);
+    va_draw(edge, va_ce - edge, pt, buf, sc);
 }
 
 #ifdef CUBEPROF
@@ -513,19 +324,13 @@ void cube_main(void)
     rec[1] = 32767;
     for (i = 2; i < 256; i++)
         rec[i] = 32768 / i;
-    for (i = 0; i < 256; i++)
-        sc.row[i] = i * 80;
-    for (i = 0; i < 320; i++)
-        sc.column[i] = (u32)((i & 15) << 12 | 0x0b4a) << 16 | (i >> 4) * 2;
+    va_screen(&sc, 80, 0);
     for (i = 1; i < 4; i++)
         for (j = 0; j < 8; j++)
             cidx[i][j] = (i & 1) << 1 | (i >> 1) << 3 | (j & 1) | (j >> 1 & 1) << 2 | (j >> 2) << 4;
     tex = k_alloc(PHASES * 8192);
     make_texture();
-    n_set = n_shown = -1;
-    q_head = q_tail = q_busy = 0;
-    k_blit_hook = blit_done;
-    k_vbl_hook = vbl;
+    bq_start();
     while (!k_exit() && k_mus_plus() < 13 && !k_mus_after(68, 13))
         k_waitvbl();
     t0 = k_frames;
@@ -536,7 +341,7 @@ void cube_main(void)
         u8 code[6], seen[3];
         /* until the picture before the last one is on the screen */
         mark(n, 0);
-        while (n_shown < n - 2)
+        while (bq_shown < n - 2)
             ;
         mark(n, 1);
         frames = k_frames - t0;
@@ -623,7 +428,7 @@ void cube_main(void)
             }
         }
         mark(n, 3);
-        wait_queue();
+        bq_wait();
         mark(n, 4);
         if (nf)
             outlines(code, scr[b].face, &sc);
@@ -631,9 +436,7 @@ void cube_main(void)
         finish(n, b, box, r0, r1);
         mark(n, 6);
     }
-    wait_queue();
-    k_vbl_hook = 0;
-    k_blit_hook = 0;
+    bq_stop();
     k_set_copper(k_empty_copper);
     k_waitvbl();
 }
