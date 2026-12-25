@@ -172,6 +172,7 @@ int k_waitvbl(void)
     trim_check();
     while (k_frames == f)
         ;
+    k_free_old();
     d = k_frames - last_wait;
     last_wait = k_frames;
 #ifdef FPSSTAT
@@ -217,7 +218,8 @@ u32 k_empty_copper[] = {
 };
 
 static void preload_kick(void);
-static volatile int old_pending, old_hold;
+static volatile int old_pending, old_hold, old_unseen;
+static u32 unseen_since;
 const void *cur_copper = k_empty_copper;
 
 /* A part can keep using the previous part's memory (e.g. its picture)
@@ -240,8 +242,25 @@ void k_set_copper(const void *list)
     COP1LC = (u32)list;
     DMACON = DMAF_SETCLR | DMAF_RASTER;    /* k_blank switches it off */
     if (old_pending && !old_hold) {
+        if (k_get_sr() & 0x700) {
+            /* from an interrupt: the main program does the rest (k_free_old) */
+            if (!old_unseen) unseen_since = k_frames;
+            old_unseen = 1;
+            return;
+        }
         /* the previous part's display stays up until now */
         k_waitvbl();
+        k_mem_free_tag(MEM_OLD);
+        old_pending = 0;
+        preload_kick();
+    }
+}
+
+/* frees the previous part's memory if an interrupt took its display away */
+void k_free_old(void)
+{
+    if (old_unseen && k_frames != unseen_since) {
+        old_unseen = 0;
         k_mem_free_tag(MEM_OLD);
         old_pending = 0;
         preload_kick();
@@ -306,7 +325,32 @@ static u32 find_gap_high(u32 size)
     return best;
 }
 
+/* lower end of the smallest gap that fits (for what stays longer than a part:
+ * music and preloads, so that they do not split the large area the parts
+ * need) */
+static u32 find_gap_best(u32 size)
+{
+    u32 pos = FREE_START, best = 0, bsize = ~0u;
+    int i;
+    for (i = 0; i <= nblk; i++) {
+        u32 lim = i < nblk ? blk[i].start : CHIP_END;
+        if (lim >= pos && lim - pos >= size && lim - pos < bsize) {
+            best = pos;
+            bsize = lim - pos;
+        }
+        if (i < nblk && blk[i].end > pos)
+            pos = (blk[i].end + 7) & ~7u;
+    }
+    return best;
+}
+
 static int alloc_high;
+
+static u32 find_place(u32 size, int tag)
+{
+    if (tag != MEM_PART) return find_gap_best(size);
+    return alloc_high ? find_gap_high(size) : find_gap(size);
+}
 
 void *k_alloc_tag(u32 size, int tag)
 {
@@ -314,7 +358,7 @@ void *k_alloc_tag(u32 size, int tag)
     int i, j;
     size = (size + 7) & ~7u;
     if (size == 0) size = 8;
-    p = alloc_high && tag == MEM_PART ? find_gap_high(size) : find_gap(size);
+    p = find_place(size, tag);
     if (!p && old_pending && !old_hold) {
         /* the previous part's display is still up: blank it to get its
          * memory back */
@@ -323,7 +367,7 @@ void *k_alloc_tag(u32 size, int tag)
         k_waitvbl();
         k_mem_free_tag(MEM_OLD);
         old_pending = 0;
-        p = alloc_high && tag == MEM_PART ? find_gap_high(size) : find_gap(size);
+        p = find_place(size, tag);
     }
     if (!p || nblk >= MAXBLK) {
         /* out of memory: crash screen with size, largest free block,
@@ -599,6 +643,10 @@ struct part_hdr {
 };
 void k_call(void (*fn)(void), void *stack);     /* start.S */
 
+/* load the next part at the lower end of the memory (they normally go to the
+ * upper end, out of the way of its buffers) */
+u8 k_load_low;
+
 void k_run_part(int id)
 {
 #if defined(MEMSTAT) || defined(FPSSTAT)
@@ -616,7 +664,8 @@ void k_run_part(int id)
     u8 *img, *cpu;
     u32 i;
     PHASE(0x40000000 | id);
-    alloc_high = 1;
+    alloc_high = !k_load_low;
+    k_load_low = 0;
     h = k_load_ex(id, 0, MEM_PART);
     alloc_high = 0;
     release_after();
@@ -653,6 +702,7 @@ void k_run_part(int id)
                 blk[i].tag = MEM_OLD;
     }
     old_pending = 1;
+    old_unseen = 0;
 }
 
 /* ----------------------------------------------------------------- music */

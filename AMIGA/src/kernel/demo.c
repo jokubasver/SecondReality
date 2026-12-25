@@ -58,6 +58,12 @@ void demo_main(void)
     }
 #endif
     k_preload_after(F_PART_BEGLOGO);
+    {
+        /* U2A is at the upper end until PAM shows something, and PAM would
+         * stay below it, in the middle of the memory it needs */
+        extern u8 k_load_low;
+        k_load_low = 1;
+    }
     k_run_part(F_PART_PAM);
     {
         /* PAM ends on white: show the same from kernel memory so PAM's
@@ -114,9 +120,9 @@ void demo_main(void)
     k_run_part(F_PART_WATER);
     solid(0);
     k_preload_after(F_PART_JPLOGO);
-    k_preload_after(F_MUS0_BANK2);
     k_run_part(F_PART_COMAN);
     solid(0);
+    k_preload_after(F_MUS0_BANK2);  /* (no room next to JPLOGO before it is unpacked) */
     k_preload_after(F_PART_U2E);
     k_run_part(F_PART_JPLOGO);
     /* ---- music 0 again: JPLOGO ended on white */

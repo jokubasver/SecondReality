@@ -406,6 +406,7 @@ int va_frame(void)
 {
     int b = n_drawn % 3, i, ahead;
     u16 *end = list;
+    k_free_old();
     prof_mark(0);
     if (!advance(next_field(step)))
         return 0;

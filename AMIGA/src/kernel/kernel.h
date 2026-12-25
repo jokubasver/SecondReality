@@ -73,6 +73,9 @@ unsigned int k_unpack(const void *packed, void *dest);
 
 /* ---- display ----------------------------------------------------------- */
 void k_set_copper(const void *list);     /* takes effect at next VBL */
+/* a part whose first k_set_copper is called by an interrupt calls this from
+ * its main loop (k_waitvbl does too) */
+void k_free_old(void);
 void k_blank(void);                      /* black screen, bitplanes off */
 /* keep the previous part's memory (shown picture) until released */
 void k_hold_old(void);
