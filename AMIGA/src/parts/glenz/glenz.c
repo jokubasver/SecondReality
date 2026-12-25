@@ -158,11 +158,35 @@ static s32 tri_area(const u8 *t)
 static u8 slot_rgb[4][3];
 static int lightshift = 9;
 
+/* Up to 12 faces are visible, each with its own shade, for 3 colour slots.
+ * The shade grows with the area seen, so errors are weighted with it: one
+ * tint gets two slots (split at the best place), the other one. */
+struct tint { int n; u8 l[24], face[24]; };
+
+/* squared error of faces a..b-1 in one colour, *mean = that colour */
+static u32 span_err(const struct tint *t, int a, int b, int *mean)
+{
+    u32 w = 0, wl = 0, wll = 0;
+    for (; a < b; a++) {
+        u16 l = t->l[a], k = l + 1, kl = k * l;
+        w += k;
+        wl += kl;
+        wll += (u32)kl * l;
+    }
+    if (!w) { *mean = 0; return 0; }
+    *mean = wl / w;                     /* (w < 65536, mean < 64: fits divu) */
+    {
+        u32 back = wl * *mean;          /* wll - wl^2 / w, near enough */
+        return wll > back ? wll - back : 0;
+    }
+}
+
 static void draw_a(u8 *b)
 {
-    int i, n = 0;
-    s16 key[24];
-    u8 face[24], rgb[24][3];
+    static struct tint tn[2];           /* white, blue; brightest first */
+    int i, j, k, m, split[2], mean[2][2];
+    u32 one[2], two[2];
+    tn[0].n = tn[1].n = 0;
     for (i = 0; i < 24; i++) {
         const u8 *t = tri_a + i * 4;
         s32 area = tri_area(t);
@@ -171,42 +195,45 @@ static void draw_a(u8 *b)
             if (t[0] & 2)
                 tri_edges(b + 2 * PL, t);
         } else {
+            struct tint *q = &tn[(t[0] & 2) >> 1];
             int l;
             if (lightshift == 9) l = area >> 7;
             else l = (area >> 8) + (area >> 9);
-            if (l < 0) l = 0;
             if (l > 63) l = 63;
-            if (t[0] & 2) { rgb[n][0] = 7; rgb[n][1] = l >> 1; rgb[n][2] = l; }
-            else { rgb[n][0] = rgb[n][1] = rgb[n][2] = l; }
-            key[n] = l + ((t[0] & 2) ? 64 : 0);
-            face[n] = i;
-            n++;
+            for (j = q->n++; j > 0 && q->l[j - 1] < l; j--) {
+                q->l[j] = q->l[j - 1];
+                q->face[j] = q->face[j - 1];
+            }
+            q->l[j] = l;
+            q->face[j] = i;
         }
     }
-    /* group the visible faces into 3 slots by brightness/tint */
-    {
-        int j, k, order[24];
-        for (i = 0; i < n; i++) order[i] = i;
-        for (i = 1; i < n; i++)
-            for (j = i; j > 0 && key[order[j - 1]] > key[order[j]]; j--) {
-                int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
-            }
-        for (k = 1; k <= 3; k++) {
-            int s0 = (k - 1) * n / 3, s1 = k * n / 3, r = 0, g = 0, bl = 0, c = s1 - s0;
-            for (j = s0; j < s1; j++) {
-                int f = order[j];
-                r += rgb[f][0]; g += rgb[f][1]; bl += rgb[f][2];
-                {
-                    const u8 *t = tri_a + face[f] * 4;
-                    if (k & 1) tri_edges(b + 3 * PL, t);
-                    if (k & 2) tri_edges(b + 4 * PL, t);
-                }
-            }
-            if (c) {
-                slot_rgb[k][0] = r / c;
-                slot_rgb[k][1] = g / c;
-                slot_rgb[k][2] = bl / c;
-            }
+    for (k = 0; k < 2; k++) {
+        int ma, mb;
+        one[k] = span_err(&tn[k], 0, tn[k].n, &m);
+        two[k] = one[k];
+        split[k] = tn[k].n;
+        for (j = 1; j < tn[k].n; j++) {
+            u32 e = span_err(&tn[k], 0, j, &ma) + span_err(&tn[k], j, tn[k].n, &mb);
+            if (e < two[k]) { two[k] = e; split[k] = j; }
+        }
+    }
+    m = one[0] + two[1] < two[0] + one[1];      /* the tint with two slots */
+    split[1 - m] = tn[1 - m].n;
+    for (k = 0; k < 2; k++) {
+        span_err(&tn[k], 0, split[k], &mean[k][0]);
+        span_err(&tn[k], split[k], tn[k].n, &mean[k][1]);
+    }
+    for (k = 1; k <= 3; k++) {          /* slots 1 and 2: tint m, 3: the other */
+        int q = k == 3 ? 1 - m : m, l = mean[q][k == 2];
+        int f0 = k == 2 ? split[q] : 0, f1 = k == 2 ? tn[q].n : split[q];
+        slot_rgb[k][0] = q ? 7 : l;
+        slot_rgb[k][1] = q ? l >> 1 : l;
+        slot_rgb[k][2] = l;
+        for (j = f0; j < f1; j++) {
+            const u8 *t = tri_a + tn[q].face[j] * 4;
+            if (k & 1) tri_edges(b + 3 * PL, t);
+            if (k & 2) tri_edges(b + 4 * PL, t);
         }
     }
 }

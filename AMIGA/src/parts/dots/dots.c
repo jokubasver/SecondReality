@@ -10,7 +10,7 @@
 #include "kernel.h"
 #include "dots_data.h"
 
-#define DOTN 384                /* the original has 512 */
+#define DOTN 512
 #define LINE0 0x48
 #define ROW 210                 /* 5 planes x 42 bytes */
 #define NROWS 202
@@ -19,18 +19,23 @@
 /* gravity for n phases: ball b gets n steps, or n + 1 - spawn[b] when it
  * was dropped in phase spawn[b] */
 void dots_phys(s16 *dots, int count, const u8 *spawn, int n, int gravity, int gravd);
-void dots_draw(const s16 *dots, int n, u8 *buf, int rotsin, int rotcos,
-               const s16 *inv, const u32 *pat, const u32 *rowoff, const u8 *lev);
+void dots_draw(const s16 *dots, const s16 *end, int sin98, int cos98,
+               const s16 *dtab, const u32 *pat, u8 *const *row, u8 *buf);
+extern const s16 dots_code[16];
 
 static s16 dot[DOTN][4];        /* x, y, z, yadd */
 static u16 dottaul[DOTN];
 static u32 pat[48];
-static u32 rowoff[NROWS];
-static u8 lev[256];
+static u8 *row[3][NROWS];
+static s16 dtab[DTABN][4];
 static u8 *buf[3];
 static u32 *cop[3];
 static u16 *colp[3], *floorp[3];
-static u8 pal[132 * 3];         /* 0..31 colours, 32..131 floor lines */
+/* 0..31 colours (6 bit), 32..131 floor lines (6 bit * 4) */
+static u8 pal[132 * 3];
+#define SC(a) ((a) < 96 ? 1 : 4)
+/* colour code of each depth shade: the frequent ones need few planes */
+static const u8 code[15] = {2, 8, 10, 9, 1, 3, 6, 4, 7, 13, 5, 14, 15, 12, 11};
 static u32 seed = 1;
 static u8 spawn[DOTN];          /* phase (1..) a ball was dropped in, 0 = none */
 
@@ -45,9 +50,24 @@ static int icos(int d) { return dsin[(d + 256) & 1023]; }
 
 static void setpal(const u8 *p)
 {
-    int i, b;
-    for (i = 0; i < 132; i++) {
-        u16 v = ((p[i * 3] >> 2) << 8) | ((p[i * 3 + 1] >> 2) << 4) | (p[i * 3 + 2] >> 2);
+    int i, b, k;
+    /* the floor has only a few of the Amiga's greys: spread the rounding
+     * error over the lines, a third of a step apart for red/green/blue */
+    int e[3] = {0, 5, 10};
+    for (i = 0; i < 132; i++, p += 3) {
+        u16 v = 0;
+        for (k = 0; k < 3; k++) {
+            int t;
+            if (i < 32)
+                t = p[k] >> 2;
+            else {
+                t = p[k] ? p[k] + e[k] : 0;
+                e[k] = t & 15;
+                t >>= 4;
+                if (t > 15) t = 15;
+            }
+            v = (v << 4) | t;
+        }
         for (b = 0; b < 3; b++) {
             if (i < 32)
                 colp[b][i * 2 + 1] = v;
@@ -72,20 +92,20 @@ void part_main(void)
         pat[16 + a] = 0xf0000000u >> a;
         pat[32 + a] = 0xc0000000u >> a;
     }
-    for (a = 0; a < NROWS; a++)
-        rowoff[a] = a * ROW;
-    for (a = 0; a < 256; a++) {
-        int cc = a - (43 + 20) / 2;
+    for (a = 0; a < DTABN; a++) {
+        int bp = (a * 8 + 4) * 8 / 9, sh = 100 + (dinv[a] >> 3), cc = (bp >> 8) - (43 + 20) / 2;
         cc = cc * 3 / 4 + 8;
         if (cc < 0) cc = 0; else if (cc > 15) cc = 15;
         cc = 15 - cc;
         if (cc > 14) cc = 14;
-        lev[a] = cc + 1;
+        dtab[a][0] = dinv[a];
+        dtab[a][1] = dots_code[sh > 199 ? 0 : code[cc]];
+        dtab[a][2] = (sh > 199 ? 199 : sh) * ROW - 32768;
     }
-    /* palette: 1 shadow, 2 + 2k / 3 + 2k ball edge / centre of shade k */
+    /* palette: 1 shadow, 2c / 2c + 1 ball edge / centre of shade code c */
     for (a = 0; a < 15; a++)
         for (b = 2; b < 4; b++) {
-            int cc = 100 + a * 9, n = 2 + 2 * a + (b - 2);
+            int cc = 100 + a * 9, n = 2 * code[a] + (b - 2);
             pal[n * 3] = cols[b][0];
             pal[n * 3 + 1] = cols[b][1] * cc / 256;
             pal[n * 3 + 2] = cols[b][2] * cc / 256;
@@ -93,12 +113,14 @@ void part_main(void)
     for (a = 0; a < 100; a++) {
         int cc = 64 - 256 / (a + 4);
         cc = cc * cc / 64;
-        pal[(32 + a) * 3] = pal[(32 + a) * 3 + 1] = pal[(32 + a) * 3 + 2] = cc / 4;
+        pal[(32 + a) * 3] = pal[(32 + a) * 3 + 1] = pal[(32 + a) * 3 + 2] = cc;
     }
-    pal[3] = pal[4] = pal[5] = pal[(32 + 23) * 3];     /* shadow: colour 87 */
+    pal[3] = pal[4] = pal[5] = pal[(32 + 23) * 3] / 4;     /* shadow: colour 87 */
     /* screens */
     for (i = 0; i < 3; i++) {
         buf[i] = k_alloc(BUFSZ);
+        for (a = 0; a < NROWS; a++)
+            row[i][a] = buf[i] + a * ROW;
         cop[i] = k_alloc((64 + 100 * 2) * 4);
         c = cop[i];
         *c++ = CMOVE(R_DIWSTRT, 0x2c81);
@@ -155,7 +177,7 @@ void part_main(void)
         int s = 64 - (int)((k_frames - t0) * 7 / 5) / 2;
         if (s < 0) s = 0;
         for (a = 0; a < 132 * 3; a++)
-            pal2[a] = pal[a] > s ? pal[a] - s : 0;
+            pal2[a] = pal[a] > s * SC(a) ? pal[a] - s * SC(a) : 0;
         setpal(pal2);
         k_waitvbl();
         if (!s || k_exit()) break;
@@ -202,15 +224,16 @@ void part_main(void)
             } else if (frame < 2400) {
                 a = frame - 2360;
                 for (b = 0; b < 132 * 3; b += 3) {
-                    int v;
-                    v = pal[b] + a * 3; pal2[b] = v > 63 ? 63 : v;
-                    v = pal[b + 1] + a * 3; pal2[b + 1] = v > 63 ? 63 : v;
-                    v = pal[b + 2] + a * 4; pal2[b + 2] = v > 63 ? 63 : v;
+                    int v, m = 63 * SC(b);
+                    v = pal[b] + a * 3 * SC(b); pal2[b] = v > m ? m : v;
+                    v = pal[b + 1] + a * 3 * SC(b); pal2[b + 1] = v > m ? m : v;
+                    v = pal[b + 2] + a * 4 * SC(b); pal2[b + 2] = v > m ? m : v;
                 }
             } else if (frame < 2440) {
                 a = 63 - (frame - 2400) * 2;
                 if (a < 0) a = 0;
-                memset(pal2, a, sizeof(pal2));
+                memset(pal2, a, 96);
+                memset(pal2 + 96, a * 4, sizeof(pal2) - 96);
             }
             if (dropper > 4000) dropper -= 100;
             rotcos = icos(rot) * 64;
@@ -238,7 +261,8 @@ void part_main(void)
             dots_phys(&dot[0][0], DOTN, spawn, nph, gravity, gravd);
             memset(spawn, 0, sizeof(spawn));
         }
-        dots_draw(&dot[0][0], DOTN, buf[cur], rotsin, rotcos, dinv, pat + 16, rowoff, lev);
+        dots_draw(&dot[0][0], &dot[DOTN][0], rotsin * 9 / 8, rotcos * 9 / 8, dtab[0], pat + 16,
+                  row[cur], buf[cur]);
         k_set_copper(cop[cur]);
         k_waitvbl();
         /* clear the screen shown before (drawn into again in two frames) */
