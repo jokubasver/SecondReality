@@ -43,7 +43,8 @@ zoom_code:
 	rts
 
 | void lens_run(const u8 *src, const u16 *code, const u16 *rows, const u8 *tab, u8 *tmp, int nrows)
-|   calls the generated row routines; tmp points at the first row's output
+|   calls the generated row routines; tmp points at the first row's output;
+|   tab: 128 bytes into the first of 3 tables of 256 bytes (lens zones)
 	.globl	lens_run
 lens_run:
 	movem.l	d2-d7/a2-a6,-(sp)
@@ -51,6 +52,8 @@ lens_run:
 	move.l	52(sp),a5
 	move.l	56(sp),a1
 	move.l	60(sp),a2
+	lea	256(a2),a4
+	lea	512(a2),a6
 	move.l	64(sp),a3
 	move.l	68(sp),d7
 	subq.w	#1,d7
@@ -58,8 +61,11 @@ lens_run:
 	moveq	#0,d1
 .Lrr:	moveq	#0,d2
 	move.w	(a1)+,d2
-	lea	0(a5,d2.l),a4
-	jsr	(a4)
+	add.l	a5,d2
+	pea	1f(pc)
+	move.l	d2,-(sp)
+	rts				| to the row's code
+1:
 	lea	80(a3),a3
 	dbra	d7,.Lrr
 .Lrend:	movem.l	(sp)+,d2-d7/a2-a6

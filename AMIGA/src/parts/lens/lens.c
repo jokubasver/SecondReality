@@ -26,7 +26,7 @@ void lens_run(const u8 *src, const u16 *code, const u16 *rows, const u8 *tab, u8
 void zoom_c2p(const u8 *texmid, const u16 *rowbase, const u8 *tab, u8 *tmp, int nrows);
 extern u16 zoom_code[];
 
-static u32 ltab[64], ztab[64];
+static u32 ltab[3][64], ztab[64];       /* ltab: one for each zone of the lens */
 static u8 *scr[2];
 static u32 *cop[2];
 static u16 *colp[2];
@@ -37,16 +37,23 @@ static struct { s16 lx, ly, r0, r1; } old[2];
 
 static void mk_tabs(void)
 {
-    int j, c, p;
+    int j, c, p, g;
+    for (g = 0; g < 3; g++)
+        for (j = 0; j < 4; j++)
+            for (c = 0; c < 16; c++) {
+                u32 l = 0;
+                for (p = 0; p < 4; p++)
+                    if (lensmap[g * 16 + c] & (1 << p))
+                        l |= (u32)(0xc0 >> (2 * j)) << (24 - 8 * p);
+                ltab[g][j * 16 + c] = l;
+            }
     for (j = 0; j < 4; j++)
         for (c = 0; c < 16; c++) {
-            u32 l = 0, z = 0;
+            u32 z = 0;
             for (p = 0; p < 4; p++)
                 if (c & (1 << p)) {
-                    l |= (u32)(0xc0 >> (2 * j)) << (24 - 8 * p);
                     z |= (u32)(j == 0 ? 0xf0 : j == 1 ? 0x0f : 0) << (24 - 8 * p);
                 }
-            ltab[j * 16 + c] = l;
             ztab[j * 16 + c] = z;
         }
 }
@@ -113,11 +120,11 @@ static void set_pal(int x)
 {
     int i, k;
     for (i = 0; i < 16; i++) {
-        const u8 *b = pal + i * 3, *t = pal + 48 + i * 3;
+        const u8 *b = pal + i * 3, *t = pal + 48 + i * 3, *tb = pal + 96 + i * 3;
         int c[3];
         set_col(i, b[0], b[1], b[2]);
         for (k = 0; k < 3; k++)
-            c[k] = t[k] - b[k] * (31 - x) / 31;
+            c[k] = t[k] - tb[k] * (31 - x) / 31;
         set_col(16 + i, c[0], c[1], c[2]);
     }
 }

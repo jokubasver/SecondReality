@@ -63,14 +63,19 @@ def choose_palette(rgb, n, fixed=(), power=0.6, iters=40):
     return pal
 
 
-def dither(rgb, pal, strength=0.85):
-    """Serpentine Floyd-Steinberg.  Returns h x w indices."""
+def dither(rgb, pal, strength=0.85, near=0):
+    """Serpentine Floyd-Steinberg.  Returns h x w indices.  near: only use
+    the that many palette colours nearest to a pixel's own colour (no stray
+    dots of quite another hue, for pictures that get magnified)."""
     h, w, _ = rgb.shape
     P = [tuple(p) for p in pal]
     Pw = np.array(pal) * W
     buf = [[list(map(float, px)) for px in row] for row in rgb.tolist()]
     out = np.zeros((h, w), int)
     cache = {}
+    if near:
+        D = (((rgb[:, :, None] - np.array(pal)[None, None]) * W) ** 2).sum(-1)
+        cand = np.argsort(D, -1, kind='stable')[..., :near]
     for y in range(h):
         rng = range(w) if not y & 1 else range(w - 1, -1, -1)
         s = 1 if not y & 1 else -1
@@ -78,8 +83,11 @@ def dither(rgb, pal, strength=0.85):
         for x in rng:
             r, g, b = row[x]
             key = (int(r) >> 1, int(g) >> 1, int(b) >> 1)
-            i = cache.get(key)
-            if i is None:
+            i = None if near else cache.get(key)
+            if near:
+                c = cand[y, x]
+                i = int(c[(((np.array((r, g, b)) * W) - Pw[c]) ** 2).sum(1).argmin()])
+            elif i is None:
                 i = cache[key] = int((((np.array((r, g, b)) * W) - Pw) ** 2).sum(1).argmin())
             out[y, x] = i
             p = P[i]
