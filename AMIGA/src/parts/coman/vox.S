@@ -1,10 +1,12 @@
 | 3DSINFLD: ray march one screen column through the wave landscape.
 |
 | void vox_col(int x, int y, int xs, int ys, u16 *cell, u16 *top,
-|              const s16 *w1mid, const s16 *w2mid, const u16 *cols, s32 dir)
+|              const s16 *w1mid, const s16 *w2mid, const u32 *cols, s32 dir,
+|              s32 height)
 |   x/y: byte positions in the wave tables (16 bit, wrapping), xs/ys: steps
 |   for the near half (doubled for the far half).  cell: copper colour
-|   word of the bottom cell; rows go up by 2 copper lines; top: the
+|   word of the bottom cell; rows go up by 2 copper lines; cols: colours
+|   for the two lines of a cell; height: of the ray at the start; top: the
 |   column's highest cell.  Cells above the landscape are set to black.
 
 LSLOT = 172
@@ -21,7 +23,7 @@ vox_col:
 	move.l	80(sp),a6
 	move.l	84(sp),d7
 	add.l	d7,d7			| near: two steps of the ray per step
-	moveq	#0,d6
+	move.l	88(sp),d6
 	.include "coman_steps.i"
 .Ldone:	cmp.l	a5,a3
 	bcs.s	.Lfull

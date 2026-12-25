@@ -4,7 +4,9 @@
  *
  * Amiga version: a copper chunky screen of 40 x 70 cells (8x2 pixels) in
  * 12 bit colour; each column is ray marched through the two wave height
- * tables in 64 steps (192 in the original, its far half doubled).
+ * tables in 58 steps (192 in the original, its far half doubled).  The
+ * second line of a cell is 4 pixels to the side and rounds the colour the
+ * other way, which hides the cells.  Double buffered.
  */
 #include "kernel.h"
 #include "coman_data.h"
@@ -15,35 +17,47 @@
 #define TOP0 52                 /* landscape top line (vbuf row 60) */
 
 void vox_col(int x, int y, int xs, int ys, u16 *cell, u16 *top,
-             const s16 *w1mid, const s16 *w2mid, const u16 *cols, s32 dir);
+             const s16 *w1mid, const s16 *w2mid, const u32 *cols, s32 dir, s32 height);
 
-static u16 coltab[128];
+#define DIR (-(200 - 70) * 2560L)
+
+static u32 coltab[128];         /* colours for the two lines of a cell */
 
 void part_main(void)
 {
-    u32 *cop, *c;
-    u8 *lines;
-    int i, a, startrise = 160, frame = 0, rot = 0, rot2 = 0;
-    int xwav = 0, ywav = 0, top, oldtop = -1;
+    u32 *cop[2], *c;
+    u8 *linesb[2], *lines;
+    int oldtop[2] = {-1, -1}, b, i, a, startrise = 160, frame = 0, rot = 0, rot2 = 0;
+    int xwav = 0, ywav = 0, top;
     u32 t0, ph = 0, cam = 0;
     int rsin = 0, rcos = 0, rsin2 = 0, rcos2 = 0;
-    for (i = 0; i < 128; i++)
-        coltab[i] = ((cpal[i * 3] >> 2) << 8) | ((cpal[i * 3 + 1] >> 2) << 4) | (cpal[i * 3 + 2] >> 2);
-    cop = k_alloc(8 * 4 + NSLOT * LSLOT);
-    c = cop;
-    *c++ = CMOVE(R_BPLCON0, 0x0200);
-    *c++ = CMOVE(R_COLOR00, 0);
-    lines = (u8 *)c;
-    for (i = 0; i < NSLOT; i++) {
-        int k;
-        /* slots from line 200 on are never executed (after CEND) */
-        *c++ = CWAIT((LINE0 + i) & 0xff, 0x3c);
-        for (k = 0; k < 40; k++)
-            *c++ = CMOVE(R_COLOR00, 0);
-        *c++ = CMOVE(R_COLOR00, 0);
-        *c++ = i == 199 ? CEND : (LINE0 + i == 255) ? CWAIT_PAL : CMOVE(0x1fe, 0);
+    for (i = 0; i < 128; i++) {
+        u32 v = 0, w = 0;
+        for (a = 0; a < 3; a++) {
+            int p = cpal[i * 3 + a], q = (p + 2) >> 2;
+            v = (v << 4) | (p >> 2);
+            w = (w << 4) | (q > 15 ? 15 : q);
+        }
+        coltab[i] = (v << 16) | w;
     }
-    k_set_copper(cop);
+    for (b = 0; b < 2; b++) {
+        cop[b] = k_alloc(8 * 4 + NSLOT * LSLOT);
+        c = cop[b];
+        *c++ = CMOVE(R_BPLCON0, 0x0200);
+        *c++ = CMOVE(R_COLOR00, 0);
+        linesb[b] = (u8 *)c;
+        for (i = 0; i < NSLOT; i++) {
+            int k;
+            /* slots from line 200 on are never executed (after CEND) */
+            *c++ = CWAIT((LINE0 + i) & 0xff, 0x3a + (i & 1) * 2);
+            for (k = 0; k < 40; k++)
+                *c++ = CMOVE(R_COLOR00, 0);
+            *c++ = CMOVE(R_COLOR00, 0);
+            *c++ = i == 199 ? CEND : (LINE0 + i == 255) ? CWAIT_PAL : CMOVE(0x1fe, 0);
+        }
+    }
+    k_set_copper(cop[0]);
+    b = 1;
     k_waitvbl();
     while (!k_exit() && k_mus_plus() < 0 && !k_mus_after(93, 0))
         k_waitvbl();
@@ -77,34 +91,35 @@ void part_main(void)
             xwav += (160 * rsin / 256) * 4;
             ywav += (160 * rcos2 / 256) * 4;
         }
+        lines = linesb[b];
         top = TOP0 + startrise;
-        if (top > oldtop) {
+        if (top > oldtop[b]) {
             /* the landscape sinks: blank the lines it left */
             int l, k;
-            for (l = oldtop < 0 ? 0 : oldtop; l < top && l < 200; l++) {
+            for (l = oldtop[b] < 0 ? 0 : oldtop[b]; l < top && l < 200; l++) {
                 u16 *p = (u16 *)(lines + l * LSLOT) + 3;
                 for (k = 0; k < 40; k++, p += 2)
                     *p = 0;
             }
         }
-        oldtop = top;
+        oldtop[b] = top;
         for (a = 0; a < 40; a++) {
-            int x = 4 * a + 2 - 80;
+            int x = 4 * a + 3 - 80;
             int xa = (x * rcos + 160 * rsin) / 256;
             int ya = (160 * rcos2 - x * rsin2) / 256;
             u16 *bottom = (u16 *)(lines + (top + 138) * LSLOT) + 3 + 2 * a;
             u16 *ctop = (u16 *)(lines + top * LSLOT) + 3 + 2 * a;
-            vox_col((xwav & ~1) ^ 0x8000, (ywav & ~1) ^ 0x8000, (xa & ~1) * 2, (ya & ~1) * 2,
+            xa &= ~1;
+            ya &= ~1;
+            /* the first round of the march adds two steps */
+            vox_col(((xwav & ~1) + xa * (FIRST - 1)) ^ 0x8000, ((ywav & ~1) + ya * (FIRST - 1)) ^ 0x8000, xa * 2, ya * 2,
                     bottom, ctop, (const s16 *)((const u8 *)w1dta + 32768),
-                    (const s16 *)((const u8 *)w2dta + 32768), coltab, -(200 - 70) * 2560L);
+                    (const s16 *)((const u8 *)w2dta + 32768), coltab, DIR, DIR * FIRST);
         }
+        k_set_copper(cop[b]);
         k_waitvbl();
+        b ^= 1;
     }
-    for (i = 0; i < 200; i++) {
-        u16 *p = (u16 *)(lines + i * LSLOT) + 3;
-        int k;
-        for (k = 0; k < 40; k++, p += 2)
-            *p = 0;
-    }
+    k_set_copper(k_empty_copper);
     k_waitvbl();
 }

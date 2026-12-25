@@ -7,8 +7,9 @@
  *     line) and the palettes rotate.
  *  2. white flash, then four columns drop away on the beat.
  *  3. rotating bars with trails: every frame the bars are XOR filled into
- *     a 1 bit frame; the display shows the frames t, t-3, t-6, t-9 as its
- *     four bitplanes, so the colour is the overlap count.
+ *     a 1 bit frame; the four bitplanes show the current frame and those of
+ *     8, 16 and 24 VGA frames ago (4, 8 and 12 in the last section, as the
+ *     original's page flipping), so the colour is the overlap count.
  *  4. the troll picture slides in, shakes and flashes.
  */
 #include "kernel.h"
@@ -298,9 +299,11 @@ static void columns(void)
 }
 
 /* ------------------------------------------------------------------ 3 */
-#define RING 10
+#define RING 19                  /* 24 VGA frames at 50 updates a second */
 static u8 *frames;               /* RING one bit frames */
 static int fnum;
+static s16 stamp[RING];          /* VGA frame each was drawn in */
+static int spacing;             /* VGA frames between the trail layers */
 static u16 barpal[16][16];
 static int curpal;
 
@@ -327,7 +330,7 @@ static u32 *barcop[2];
 static void bars_copper(int b, int xshift)
 {
     u32 *c = barcop[b];
-    int i;
+    int i, f = fnum, left = RING - 1;
     (void)xshift;
     *c++ = CMOVE(R_DIWSTRT, 0x2c81);
     *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
@@ -340,8 +343,18 @@ static void bars_copper(int b, int xshift)
     for (i = 0; i < 16; i++)
         *c++ = CMOVE(R_COLOR00 + i * 2, barpal[curpal][i]);
     for (i = 0; i < 4; i++) {
-        int f = (fnum - i * 3 + RING * 4) % RING;
-        u32 a = (u32)frames + f * 8000;
+        u32 a;
+        if (i) {
+            /* an older frame, as near as possible to the right age */
+            int want = stamp[fnum] - i * spacing;
+            f = f ? f - 1 : RING - 1;
+            for (left--; left > 3 - i; left--) {
+                int g = f ? f - 1 : RING - 1;
+                if (stamp[f] - want <= want - stamp[g]) break;
+                f = g;
+            }
+        }
+        a = (u32)frames + f * 8000;
         *c++ = CMOVE(R_BPL1PTH + i * 4, a >> 16);
         *c++ = CMOVE(R_BPL1PTH + i * 4 + 2, a & 0xffff);
     }
@@ -403,7 +416,11 @@ static void beat_flash(int n)
 static void bars(int mode, int count)
 {
     int rot = mode == 1 ? 45 : (mode == 2 ? 50 : 45), rota = 10;
-    int vm = mode == 1 ? 50 : 100 * 64, vma = 0, rot2 = 0, xpos = 320, xposa = 0;
+    int vm = mode == 1 ? 50 : 100 * 64, vma = 0, rot2 = 0, xpos = 320, xposa = 0, i;
+    /* (the frames of the last section keep their age) */
+    for (i = 0; i < RING; i++)
+        stamp[i] -= done70;
+    spacing = mode == 3 ? 4 : 8;
     tbase = k_frames; done70 = 0;
     while (!k_exit() && count > 0) {
         int n = steps70(), wx = 160, wy = 100, b;
@@ -414,8 +431,8 @@ static void bars(int mode, int count)
         count -= n;
         beat_flash(n);
         if (mode == 3) {
-            if (k_mus_frame > 2520 && xpos == 0) break;
-            if (k_mus_frame > 2520 || count < 333) {
+            if (k_mus_frame > 2520) break;
+            if (count < 333) {
                 int r = n;
                 while (r--) {
                     xpos -= xposa / 4;
@@ -434,7 +451,8 @@ static void bars(int mode, int count)
             rot2 += 17 * n;
             wx += 320 - xpos;
         }
-        fnum = (fnum + 1) % RING;
+        if (++fnum == RING) fnum = 0;
+        stamp[fnum] = done70;
         draw_bars(rot, mode == 1 ? vm : vm / 64, wx, wy);
         /* the original advances once per drawn frame; scale to time */
         for (b = 0; b < n; b++) {
