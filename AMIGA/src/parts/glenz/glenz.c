@@ -139,12 +139,49 @@ static void bbox_points(void)
     }
 }
 
-static void tri_edges(u8 *plane, const u8 *t)
+/* An edge shared by two faces drawn into the same plane is toggled twice,
+ * so the faces only collect which planes each of the 36 edges is in (both
+ * objects have the same faces), and draw_edges() then draws each one once. */
+static u8 edge_v[36][2], face_e[24][3], edge_m[36];
+
+static void init_edges(void)
 {
-    int a = t[1], b = t[2], c = t[3];
-    xf_edge(plane, BPR, W, sx[a], sy[a], sx[b], sy[b], 0, H);
-    xf_edge(plane, BPR, W, sx[b], sy[b], sx[c], sy[c], 0, H);
-    xf_edge(plane, BPR, W, sx[c], sy[c], sx[a], sy[a], 0, H);
+    int i, j, k, n = 0;
+    for (i = 0; i < 24; i++)
+        for (j = 0; j < 3; j++) {
+            int a = tri_a[i * 4 + 1 + j], b = tri_a[i * 4 + 1 + (j + 1) % 3];
+            for (k = 0; k < n; k++)
+                if ((edge_v[k][0] == a && edge_v[k][1] == b) || (edge_v[k][0] == b && edge_v[k][1] == a)) break;
+            if (k == n) {
+                edge_v[n][0] = a;
+                edge_v[n++][1] = b;
+            }
+            face_e[i][j] = k;
+        }
+}
+
+static void face(int i, int planes)
+{
+    const u8 *e = face_e[i];
+    edge_m[e[0]] ^= planes;
+    edge_m[e[1]] ^= planes;
+    edge_m[e[2]] ^= planes;
+}
+
+/* plane bits 0-4: in b, 5: scratch */
+static void draw_edges(u8 *b)
+{
+    int i;
+    for (i = 0; i < 36; i++) {
+        int m = edge_m[i], n = 0, k, v0 = edge_v[i][0], v1 = edge_v[i][1];
+        u8 *pl[4], *p = b;
+        if (!m) continue;
+        edge_m[i] = 0;
+        for (k = 0; k < 5; k++, p += PL)
+            if (m & (1 << k)) pl[n++] = p;
+        if (m & 32) pl[n++] = scratch;
+        xf_edge(pl, n, sx[v0], sy[v0], sx[v1], sy[v1], H);
+    }
 }
 
 /* cross product of the projected triangle (checkhiddenbx); >=0 visible */
@@ -163,22 +200,25 @@ static int lightshift = 9;
  * tint gets two slots (split at the best place), the other one. */
 struct tint { int n; u8 l[24], face[24]; };
 
-/* squared error of faces a..b-1 in one colour, *mean = that colour */
-static u32 span_err(const struct tint *t, int a, int b, int *mean)
+/* sums over the faces before each one: weight, level, level squared */
+static u32 sums[2][25][3];
+
+/* squared error of faces a..b-1 of tint k in one colour, *mean = that colour */
+static u32 span_err(int k, int a, int b, int *mean)
 {
-    u32 w = 0, wl = 0, wll = 0;
-    for (; a < b; a++) {
-        u16 l = t->l[a], k = l + 1, kl = k * l;
-        w += k;
-        wl += kl;
-        wll += (u32)kl * l;
-    }
+    const u32 *p = sums[k][a], *q = sums[k][b];
+    u16 w = q[0] - p[0], m;
+    u32 wl = q[1] - p[1], back;
     if (!w) { *mean = 0; return 0; }
-    *mean = wl / w;                     /* (w < 65536, mean < 64: fits divu) */
     {
-        u32 back = wl * *mean;          /* wll - wl^2 / w, near enough */
-        return wll > back ? wll - back : 0;
+        u32 d = wl;                     /* mean < 64: the quotient fits */
+        __asm__("divu.w %1,%0" : "+d"(d) : "dmi"(w) : "cc");
+        m = d;
     }
+    *mean = m;
+    back = mulu16(wl, m) + (mulu16(wl >> 16, m) << 16);    /* wll - wl^2 / w, near enough */
+    wl = q[2] - p[2];
+    return wl > back ? wl - back : 0;
 }
 
 static void draw_a(u8 *b)
@@ -193,7 +233,7 @@ static void draw_a(u8 *b)
         if (area < 0) {
             /* back face: colour bit 2 when the face colour has bit 1 */
             if (t[0] & 2)
-                tri_edges(b + 2 * PL, t);
+                face(i, 1 << 2);
         } else {
             struct tint *q = &tn[(t[0] & 2) >> 1];
             int l;
@@ -210,19 +250,26 @@ static void draw_a(u8 *b)
     }
     for (k = 0; k < 2; k++) {
         int ma, mb;
-        one[k] = span_err(&tn[k], 0, tn[k].n, &m);
+        u32 *p = sums[k][0];
+        for (j = 0; j < tn[k].n; j++, p += 3) {
+            u16 l = tn[k].l[j], w = l + 1, wl = w * l;
+            p[3] = p[0] + w;
+            p[4] = p[1] + wl;
+            p[5] = p[2] + (u32)wl * l;
+        }
+        one[k] = span_err(k, 0, tn[k].n, &m);
         two[k] = one[k];
         split[k] = tn[k].n;
         for (j = 1; j < tn[k].n; j++) {
-            u32 e = span_err(&tn[k], 0, j, &ma) + span_err(&tn[k], j, tn[k].n, &mb);
+            u32 e = span_err(k, 0, j, &ma) + span_err(k, j, tn[k].n, &mb);
             if (e < two[k]) { two[k] = e; split[k] = j; }
         }
     }
     m = one[0] + two[1] < two[0] + one[1];      /* the tint with two slots */
     split[1 - m] = tn[1 - m].n;
     for (k = 0; k < 2; k++) {
-        span_err(&tn[k], 0, split[k], &mean[k][0]);
-        span_err(&tn[k], split[k], tn[k].n, &mean[k][1]);
+        span_err(k, 0, split[k], &mean[k][0]);
+        span_err(k, split[k], tn[k].n, &mean[k][1]);
     }
     for (k = 1; k <= 3; k++) {          /* slots 1 and 2: tint m, 3: the other */
         int q = k == 3 ? 1 - m : m, l = mean[q][k == 2];
@@ -230,12 +277,10 @@ static void draw_a(u8 *b)
         slot_rgb[k][0] = q ? 7 : l;
         slot_rgb[k][1] = q ? l >> 1 : l;
         slot_rgb[k][2] = l;
-        for (j = f0; j < f1; j++) {
-            const u8 *t = tri_a + tn[q].face[j] * 4;
-            if (k & 1) tri_edges(b + 3 * PL, t);
-            if (k & 2) tri_edges(b + 4 * PL, t);
-        }
+        for (j = f0; j < f1; j++)
+            face(tn[q].face[j], k << 3);
     }
+    draw_edges(b);
 }
 
 static void draw_b(u8 *b, int *used_scratch)
@@ -245,16 +290,17 @@ static void draw_b(u8 *b, int *used_scratch)
         const u8 *t = tri_b + i * 4;
         if (tri_area(t) >= 0) {
             if (t[0] & 2)
-                tri_edges(b + 0 * PL, t);
+                face(i, 1 << 0);
         } else {
             if (t[0] == 2)
-                tri_edges(b + 1 * PL, t);
+                face(i, 1 << 1);
             else {
-                tri_edges(scratch, t);
+                face(i, 1 << 5);
                 *used_scratch = 1;
             }
         }
     }
+    draw_edges(b);
 }
 
 /* ---------------------------------------------------------------- palette */
@@ -442,6 +488,7 @@ void part_main(void)
     s16 m[18];
     int clear_planes = 3;
 
+    init_edges();
     k_hold_old();
     buf[0] = k_alloc(PL * 5);
     buf[1] = k_alloc(PL * 5);
@@ -636,9 +683,9 @@ void part_main(void)
                     sbh = lbh[cur];
                 }
                 for (p = (frame > 800 ? 0 : 2); p < 5; p++)
-                    xf_fill(bf + p * PL, BPR, wx0, ww, bby0, bby1 - bby0);
+                    xf_fill(bf + p * PL, BPR, wx0, ww, bby0, bby1 - bby0, XF_EXCL);
                 if (used_scratch) {
-                    xf_fill(scratch, BPR, wx0, ww, bby0, bby1 - bby0);
+                    xf_fill(scratch, BPR, wx0, ww, bby0, bby1 - bby0, XF_EXCL);
                     k_blit_or(scratch + bby0 * BPR + wx0 * 2, BPR - 2 * ww,
                               bf + 2 * PL + bby0 * BPR + wx0 * 2, BPR - 2 * ww, ww, bby1 - bby0, 0);
                 }

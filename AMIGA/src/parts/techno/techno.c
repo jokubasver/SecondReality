@@ -368,7 +368,7 @@ static void bars_copper(int b, int xshift)
 
 static void draw_bars(int rot, int vm, int wx, int wy)
 {
-    u8 *f = frames + fnum * 8000;
+    u8 *f = frames + fnum * 8000, *pl[3] = { f, 0, 0 };
     int c, hx, hy, vx, vy, x0 = 320, x1 = -1, y0 = 200, y1 = -1;
     k_blit_clear(f, 0, 20, H);
     k_wait_blitter();
@@ -385,7 +385,7 @@ static void draw_bars(int rot, int vm, int wx, int wy)
         xs[3] = (hx - vx + cx) / 16 + wx;  ys[3] = (hy - vy + cy) / 16 + wy;
         for (k = 0; k < 4; k++) {
             int j = (k + 1) & 3;
-            xf_edge(f, 40, 320, xs[k], ys[k], xs[j], ys[j], 0, H);
+            xf_edge(pl, 1, xs[k], ys[k], xs[j], ys[j], H);
             if (xs[k] < x0) x0 = xs[k];
             if (xs[k] > x1) x1 = xs[k];
             if (ys[k] < y0) y0 = ys[k];
@@ -397,7 +397,7 @@ static void draw_bars(int rot, int vm, int wx, int wy)
     if (y0 < 0) y0 = 0;
     if (y1 > H) y1 = H;
     if (x0 <= x1 && y0 < y1)
-        xf_fill(f, 40, x0 >> 4, (x1 >> 4) - (x0 >> 4) + 1, y0, y1 - y0);
+        xf_fill(f, 40, x0 >> 4, (x1 >> 4) - (x0 >> 4) + 1, y0, y1 - y0, XF_INCL);
     k_wait_blitter();
 }
 

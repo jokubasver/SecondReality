@@ -3,50 +3,54 @@
 #define XORFILL_H
 #include "kernel.h"
 
-/* Toggles one pixel per row along the edge, rows [ytop, ybottom) within
- * [cy0, cy1); x is clamped to [0, w-1]. */
-static void xf_edge(u8 *plane, int bpr, int w, int xa, int ya, int xb, int yb, int cy0, int cy1)
+/* xfedge.S */
+void xf_rows(u8 *p0, u8 *p1, u8 *p2, u32 x, u32 step, int off, int n, int mode);
+
+/* Toggles one pixel per row along the edge in np (1..3) planes of 320
+ * pixels, rows [ytop, ybottom) within [0, cy1); x is clamped to the plane. */
+static void xf_edge(u8 *const *plane, int np, int xa, int ya, int xb, int yb, int cy1)
 {
-    static const u8 bm[8] = { 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };
-    int dy, q, r, err, x, y, ye;
-    u8 *row;
+    s32 step, x;
+    int dy;
     if (ya == yb)
         return;
     if (ya > yb) {
         int t = xa; xa = xb; xb = t;
         t = ya; ya = yb; yb = t;
     }
+    if (yb <= 0 || ya >= cy1)
+        return;
     dy = yb - ya;
     {
-        s32 qr, num = xb - xa;
-        __asm__("divs.w %2,%0" : "=d"(qr) : "0"(num), "d"((s16)dy) : "cc");
-        q = (s16)qr;
-        r = (s16)(qr >> 16);
+        s32 qr = xb - xa;
+        s16 q, r;
+        u32 f;
+        __asm__("divs.w %1,%0" : "+d"(qr) : "d"((s16)dy) : "cc");
+        q = qr;
+        r = qr >> 16;
+        if (r < 0) { q--; r += dy; }
+        f = (u32)(u16)r << 16;
+        __asm__("divu.w %1,%0" : "+d"(f) : "d"((s16)dy) : "cc");
+        step = ((s32)q << 16) | (u16)f;
     }
-    if (r < 0) { q--; r += dy; }
-    x = xa;
-    err = dy >> 1;
-    y = ya;
-    ye = yb > cy1 ? cy1 : yb;
-    while (y < cy0 && y < ye) {
-        x += q;
-        err += r;
-        if (err >= dy) { err -= dy; x++; }
-        y++;
+    x = ((s32)xa << 16) | 0x8000;
+    if (ya < 0) {
+        x += step * -ya;
+        ya = 0;
     }
-    row = plane + muls16(y, bpr);
-    for (; y < ye; y++, row += bpr) {
-        int xi = x < 0 ? 0 : (x >= w ? w - 1 : x);
-        row[xi >> 3] ^= bm[xi & 7];
-        x += q;
-        err += r;
-        if (err >= dy) { err -= dy; x++; }
-    }
+    if (yb > cy1) yb = cy1;
+    np--;
+    if (xa < 0 || xa > 319 || xb < 0 || xb > 319) np += 3;
+#define XF_SWAP(v) (((u32)(v) << 16) | ((u32)(v) >> 16))
+    xf_rows(plane[0], plane[1], plane[2], XF_SWAP(x), XF_SWAP(step), muls16(ya, 40), yb - ya, np);
 }
 
-/* Blitter fill (inclusive) of a rectangle in place: words [wx0, wx0+ww),
- * rows [y0, y0+h). */
-static void xf_fill(u8 *plane, int bpr, int wx0, int ww, int y0, int h)
+/* Blitter fill of a rectangle in place: words [wx0, wx0+ww), rows [y0, y0+h).
+ * Exclusive: the pixels of one side are left out, so neighbouring shapes in
+ * different planes do not overlap. */
+#define XF_INCL 0x000a          /* IFE | DESC */
+#define XF_EXCL 0x0012          /* EFE | DESC */
+static void xf_fill(u8 *plane, int bpr, int wx0, int ww, int y0, int h, int mode)
 {
     u8 *last;
     if (h <= 0 || ww <= 0)
@@ -54,7 +58,7 @@ static void xf_fill(u8 *plane, int bpr, int wx0, int ww, int y0, int h)
     last = plane + muls16(y0 + h - 1, bpr) + (wx0 + ww - 1) * 2;
     k_wait_blitter();
     BLTCON0 = 0x09f0;
-    BLTCON1 = 0x000a;          /* IFE | DESC */
+    BLTCON1 = mode;
     BLTAFWM = 0xffff;
     BLTALWM = 0xffff;
     BLTAPT = (u32)last;
