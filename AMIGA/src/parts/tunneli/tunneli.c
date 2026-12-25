@@ -12,14 +12,33 @@
 #define LINE0 0x48
 #define VEKE 1060
 
-void tun_ring(const s16 *pts, int dx, int dy40, u8 *plane, int mask);
+#define PAIRS 33                    /* dots of a ring: pairs above each other */
+
+/* p: bit number and the offsets of both dots for each pair */
+void tun_ring(const u16 *p, int n, u8 *plane, int off, int mask);
 
 struct ring { s16 x, y; u8 c; };
 static struct ring putki[101];
 static u8 *buf[3];                  /* triple: the blitter clears one */
 static u32 *cop[3];
-static int sade[101];
-static s16 ext[101][4];             /* ring extents: x min/max, y*40 min/max */
+static u16 (*tab)[8][PAIRS][3];     /* per circle and x & 7: see tun_ring */
+
+static void build_tab(void)
+{
+    const s16 *x = px;
+    const u8 *v = pv;
+    int c, i, s;
+    for (c = 0; c < CIRCLES; c++, x += PAIRS, v += PAIRS)
+        for (s = 0; s < 8; s++) {
+            u16 *t = tab[c][s][0];
+            for (i = 0; i < PAIRS; i++) {
+                int X = x[i] + s, o = (X >> 3) + 100 * 40, y = v[i] * 40;
+                *t++ = ~X & 7;
+                *t++ = o - y;
+                *t++ = o + y;
+            }
+        }
+}
 
 static void build_copper(int b)
 {
@@ -64,20 +83,8 @@ void part_main(void)
         memset(buf[x], 0, PL * 4);
         build_copper(x);
     }
-    for (x = 0; x <= 100; x++) {
-        const s16 *p;
-        int i;
-        sade[x] = 16384 / (x * 7 + 95);
-        p = pcalc + sade[x] * 128;
-        ext[x][0] = ext[x][2] = 32767;
-        ext[x][1] = ext[x][3] = -32768;
-        for (i = 0; i < 64; i++, p += 2) {
-            if (p[0] < ext[x][0]) ext[x][0] = p[0];
-            if (p[0] > ext[x][1]) ext[x][1] = p[0];
-            if (p[1] < ext[x][2]) ext[x][2] = p[1];
-            if (p[1] > ext[x][3]) ext[x][3] = p[1];
-        }
-    }
+    tab = k_alloc(CIRCLES * sizeof(*tab));
+    build_tab();
     memset(putki, 0, sizeof(putki));
     k_set_copper(cop[0]);
     last = k_frames;
@@ -93,7 +100,8 @@ void part_main(void)
             int bx = putki[x].x - putki[5].x;
             int by = putki[x].y - putki[5].y;
             int k = (x * 10 + 6) / 13;          /* round(x / 1.3) */
-            int c = putki[x].c, idx;
+            int c = putki[x].c, idx, r = circle[x], n = PAIRS, a = 0;
+            const s16 *xs = px + r * PAIRS;
             if (!c || k == 4)
                 continue;
             /* brightness 64-k (0..63) to 1..7 */
@@ -101,10 +109,15 @@ void part_main(void)
             if (idx < 1) idx = 1;
             if (idx > 7) idx = 7;
             if (c == 128) idx |= 8;
-            if (bx + ext[x][0] >= 0 && bx + ext[x][1] <= 319 &&
-                by * 40 + ext[x][2] >= 0 && by * 40 + ext[x][3] <= 199 * 40)
-                idx |= 16;                  /* on the screen: no clipping */
-            tun_ring(pcalc + sade[x] * 128, bx, by * 40, b, idx);
+            /* the pairs are sorted by x: leave out those beside the screen */
+            while (n && xs[n - 1] + bx > 319) n--;
+            while (a < n && xs[a] + bx < 0) a++;
+            if (a == n)
+                continue;
+            /* (the radius is the middle pair's v) */
+            if (by + 100 - pv[r * PAIRS + PAIRS / 2] >= 0 && by + 100 + pv[r * PAIRS + PAIRS / 2] <= 199)
+                idx |= 16;                  /* no clipping */
+            tun_ring(tab[r][bx & 7][a], n - a, b, by * 40 + (bx >> 3), idx);
         }
         k_set_copper(cop[cur]);
         k_waitvbl();
