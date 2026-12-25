@@ -136,11 +136,7 @@ static void trim_check(void);
 static u32 busy;
 void k_stat(int d)
 {
-    /* per part: waits that came 2+ frames after the last one (high
-     * word) and the frames they took (low word) */
-    extern u32 k_memstat[32];
     extern int k_memstat_part;
-    if (d >= 2 && d < 100) k_memstat[k_memstat_part & 31] += 0x10000 + d;
     {
         static u16 nw, fr, sw, at;
         nw++; fr += d; if (d >= 2) sw++;
@@ -658,6 +654,10 @@ void k_run_part(int id)
         if (!n) { int q; for (q = 0; q < 32; q++) k_memstat[q] = 0xffffffff; }
 #endif
         k_memstat_part = n++;
+#ifdef FPSSTAT
+        /* when it started: frame, music order and row */
+        k_memstat[k_memstat_part & 31] = k_frames << 16 | k_mus_order << 8 | k_mus_row;
+#endif
     }
 #endif
     struct part_hdr *h;

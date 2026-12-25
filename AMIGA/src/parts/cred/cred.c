@@ -1,23 +1,27 @@
 /*
  * CRED - the credits: 21 screens, a picture of the part slides in from
  * the right and the names rise from below, stay, and leave
- * (CREDITS/MAIN.C).  Amiga layout: picture above, names below; the screen
- * buffers are 640 pixels wide so the picture needs no clipping.
+ * (CREDITS/MAIN.C).  Amiga layout: picture above, names below.  Nothing is
+ * drawn while they move: the picture is in the middle of a wide buffer that
+ * the hardware scrolls sideways, and the text rises because the copper
+ * switches to its planes further up on every frame.
  */
 #include "kernel.h"
 #include "cred_data.h"
 
-#define BPR 80                  /* 640 pixel buffer, the middle 320 shown */
-#define PL (BPR * 200)
 #define LINE0 0x48
 #define PICY 6
+#define PICB 102                /* picture buffer: bytes per row, */
+#define PICX 336                /* the picture's place in it */
+#define PICPL (PICB * 100)
 #define TEXTY 114
 #define TEXTH 86
 #define LINEH 21
 
-static u8 *scr[2], *tbuf, *ones;
+static u8 *pbuf, *tbuf;
 static u32 *cop[2];
 static u16 *colp[2];
+static u16 *picp[2], *textp[2];  /* what changes in the copper lists */
 
 /* as the released demo shows them (the sources differ on a few screens) */
 static const char *const texts[NPICS] = {
@@ -69,46 +73,55 @@ static const char *print_line(int y, const char *t)
     return p + 1;
 }
 
-static void blit(const u8 *src, int smod, u8 *dst, int dmod, int w, int h, int shift, int fwm_ok)
+/* the picture's left edge at screen x (-160..320), the text dy rows lower */
+static void show(int b, int x, int dy)
 {
-    k_wait_blitter();
-    BLTCON0 = 0x09f0 | (shift << 12);
-    BLTCON1 = 0;
-    BLTAFWM = 0xffff;
-    BLTALWM = fwm_ok ? 0xffff : 0x0000;
-    BLTAPT = (u32)src;
-    BLTDPT = (u32)dst;
-    BLTAMOD = smod;
-    BLTDMOD = dmod;
-    BLTSIZE = (h << 6) | w;
+    int left = PICX - x, i;
+    u32 a = (u32)pbuf + ((left + 15) >> 4) * 2 - 2;
+    u16 *c = picp[b];
+    c[1] = (-left & 15) * 0x11;
+    for (i = 0; i < 5; i++, a += PICPL) {
+        c[3 + i * 4] = a >> 16;
+        c[5 + i * 4] = a;
+    }
+    i = LINE0 + TEXTY + dy;
+    /* (at least two lines above the end, and never in line 255, after which
+     * the copper waits for line 256) */
+    if (i == 255) i = 254;
+    c = textp[b];
+    if (i < 256) {
+        c[0] = i << 8 | 0x07;
+        c[1] = 0xfffe;
+        c[3] = 0x4200;
+        c[4] = 0xffdf;
+        c[5] = 0xfffe;
+        c[7] = 0x4200;
+    } else {
+        c[0] = 0xffdf;
+        c[1] = 0xfffe;
+        c[3] = 0x0200;
+        c[4] = (i & 0xff) << 8 | 0x07;
+        c[5] = 0xfffe;
+        c[7] = i < LINE0 + 200 ? 0x4200 : 0x0200;
+    }
+    k_set_copper(cop[b]);
+    k_waitvbl();
 }
 
-/* picture at buffer x (0..480), text at screen y offset dy */
-static void compose(int b, int pic, int x, int dy)
+static void set_pic(int pic)
 {
-    u8 *s = scr[b];
-    int p, h;
-    /* clear everything from the picture's first row on (the planes are
-     * contiguous, rows 0..PICY-1 stay empty) */
-    k_wait_blitter();
-    BLTCON0 = 0x0100;
-    BLTCON1 = 0;
-    BLTDPT = (u32)(s + PICY * BPR);
-    BLTDMOD = 0;
-    BLTSIZE = ((5 * 200 - PICY) << 6) | 40;
-    /* picture: 4 planes + plane 4 set (colours 16..31), 11 words with
-     * the spill word masked */
-    for (p = 0; p < 5; p++) {
-        const u8 *src = p < 4 ? cpics + pic * 8000 + p * 2000 : ones;
-        blit(src, -2, s + p * PL + PICY * BPR + (x >> 4) * 2, BPR - 22, 11, 100, x & 15, 0);
+    const u32 *src = (const u32 *)(cpics + pic * 8000);
+    int p, y;
+    for (p = 0; p < 4; p++) {
+        u8 *d = pbuf + p * PICPL + PICX / 8;
+        for (y = 0; y < 100; y++, d += PICB) {
+            u16 *q = (u16 *)d;
+            const u16 *f = (const u16 *)src;
+            int k;
+            for (k = 0; k < 10; k++) q[k] = f[k];
+            src += 5;
+        }
     }
-    /* text */
-    h = 200 - (TEXTY + dy);
-    if (h > TEXTH) h = TEXTH;
-    if (h > 0)
-        for (p = 0; p < 4; p++)
-            blit(tbuf + p * 40 * TEXTH, 0, s + p * PL + (TEXTY + dy) * BPR + 20, BPR - 40, 20, h, 0, 1);
-    k_wait_blitter();
 }
 
 static void set_pal(int pic)
@@ -131,39 +144,50 @@ void part_main(void)
 {
     u32 *c;
     int i, b = 0, pic;
+    pbuf = k_alloc(PICPL * 5);
+    tbuf = k_alloc(40 * TEXTH * 4);
+    for (i = 0; i < 100; i++)           /* plane 4: colours 16..31 */
+        memset(pbuf + 4 * PICPL + i * PICB + PICX / 8, 0xff, 20);
     for (i = 0; i < 2; i++) {
-        scr[i] = k_alloc(PL * 5);
-        cop[i] = k_alloc(64 * 4);
-        c = cop[i];
+        c = cop[i] = k_alloc(80 * 4);
         *c++ = CMOVE(R_DIWSTRT, 0x2c81);
         *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
-        *c++ = CMOVE(R_DDFSTRT, 0x0038);
+        *c++ = CMOVE(R_DDFSTRT, 0x0030);
         *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-        *c++ = CMOVE(R_BPL1MOD, BPR - 40);
-        *c++ = CMOVE(R_BPL2MOD, BPR - 40);
-        *c++ = CMOVE(R_BPLCON1, 0);
+        *c++ = CMOVE(R_BPL1MOD, PICB - 42);
+        *c++ = CMOVE(R_BPL2MOD, PICB - 42);
         *c++ = CMOVE(R_BPLCON2, 0);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         colp[i] = (u16 *)c;
         for (pic = 0; pic < 32; pic++)
             *c++ = CMOVE(R_COLOR00 + pic * 2, 0);
-        for (pic = 0; pic < 5; pic++) {
-            u32 a = (u32)scr[i] + pic * PL + 20;
+        picp[i] = (u16 *)c;
+        *c++ = CMOVE(R_BPLCON1, 0);
+        for (pic = 0; pic < 10; pic++)
+            *c++ = CMOVE(R_BPL1PTH + pic * 2, 0);
+        *c++ = CWAIT(LINE0 + PICY, 0x07);
+        *c++ = CMOVE(R_BPLCON0, 0x5200);
+        *c++ = CWAIT(LINE0 + PICY + 100, 0x07);
+        *c++ = CMOVE(R_BPLCON0, 0x0200);
+        *c++ = CWAIT(LINE0 + PICY + 101, 0x07);
+        *c++ = CMOVE(R_DDFSTRT, 0x0038);
+        *c++ = CMOVE(R_BPLCON1, 0);
+        *c++ = CMOVE(R_BPL1MOD, 0);
+        *c++ = CMOVE(R_BPL2MOD, 0);
+        for (pic = 0; pic < 4; pic++) {
+            u32 a = (u32)tbuf + pic * 40 * TEXTH;
             *c++ = CMOVE(R_BPL1PTH + pic * 4, a >> 16);
             *c++ = CMOVE(R_BPL1PTH + pic * 4 + 2, a & 0xffff);
         }
-        *c++ = CWAIT(LINE0, 0x07);
-        *c++ = CMOVE(R_BPLCON0, 0x5200);
+        textp[i] = (u16 *)c;            /* see show() */
         *c++ = CWAIT_PAL;
+        *c++ = CMOVE(R_BPLCON0, 0x0200);
+        *c++ = CWAIT_PAL;
+        *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CWAIT((LINE0 + 200) & 0xff, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CEND;
     }
-    tbuf = k_alloc(40 * TEXTH * 4);
-    ones = k_alloc(20 * 100);
-    memset(ones, 0xff, 20 * 100);
-    k_set_copper(cop[0]);
-    k_waitvbl();
     for (pic = 0; pic < NPICS && !k_exit(); pic++) {
         const char *t = texts[pic];
         int y, v, line = 0;
@@ -175,6 +199,7 @@ void part_main(void)
             line++;
             if (!*t || line >= 4) break;
         }
+        set_pic(pic);
         set_pal(pic);
         /* slide in: y *= 12/13 per VGA frame */
         y = 200 * 128;
@@ -186,13 +211,10 @@ void part_main(void)
                 y = (s32)y * 12 / 13;
                 ph++;
             }
-            compose(b, pic, 240 + y / 80, y / 256);
-            k_set_copper(cop[b]);
-            k_waitvbl();
+            show(b, 80 + y / 80, y / 256);
             b ^= 1;
         }
-        compose(b, pic, 240, 0);
-        k_set_copper(cop[b]);
+        show(b, 80, 0);
         b ^= 1;
         /* stay for 200 VGA frames */
         t0 = k_frames;
@@ -211,9 +233,7 @@ void part_main(void)
                 ph++;
             }
             if (y > 200 * 128) y = 200 * 128;
-            compose(b, pic, 240 - y / 80, y / 256);
-            k_set_copper(cop[b]);
-            k_waitvbl();
+            show(b, 80 - y / 80, y / 256);
             b ^= 1;
         }
     }
