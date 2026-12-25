@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RAYSCRL (WATER): background (16 colours), the sword strip (16 colours), refraction maps."""
+"""RAYSCRL (WATER): background (16 colours), the sword strip (16 colours), refraction map."""
 import sys, os, struct
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../tools'))
 import gfxconv, omf
@@ -36,75 +36,126 @@ strip = []
 for r in range(34):
     strip += [0] * 158 + [16 + qmap[font[r * 400 + x]] if font[r * 400 + x] else 0 for x in range(SW)] + [0] * 160
 
-# number the colours so that those that replace each other often differ in
-# few bitplanes: how often, for a scroll step of 7 pixels
-maps = []
+# the maps: for each scroll buffer pixel the screen pixels it shows at.  All
+# three are drawn at the same scroll position, so they are one map here: the
+# screen bytes and the bits in them
+SCR = 158
+grp = [[{} for x in range(SCR)] for y in range(34)]
 for t in (1, 2, 3):
     b = seg('WAT%d' % t)
     w = struct.unpack('<%dH' % (len(b) // 2), b)
     i = 0
-    m = []
-    for k in range(158 * 34):
-        m.append(w[i + 1:i + 1 + w[i]])
+    for k in range(SCR * 34):
+        g = grp[k // SCR][k % SCR]
+        for p in w[i + 1:i + 1 + w[i]]:
+            off = (p // 320) * 40 + (p % 320) // 8
+            g[off] = g.get(off, 0) | 0x80 >> (p % 8)
         i += 1 + w[i]
-    maps.append(m)
-flat = np.array([v for r in idx for v in r])
-st = np.array(strip)
-src = np.array([(k // 158) * FW + k % 158 for m in maps for k in range(158 * 34) for _ in m[k]])
-back = flat[np.array([p for m in maps for ps in m for p in ps])]
-cnt = np.zeros((32, 32))
-for p in range(7, FW - 158, 5):
-    now, old = st[src + p], st[src + p - 7]
-    np.add.at(cnt, (np.where(now > 0, now, back), np.where(old > 0, old, back)), 1)
-bits = np.array([[bin(a ^ b).count('1') for b in range(32)] for a in range(32)])
-num = np.arange(32)
-cost = lambda n: (cnt * bits[n][:, n]).sum()
-best = first = cost(num)
-while True:
-    start = best
-    for a in range(1, 32):          # (0 stays the border)
-        for b in range(a + 1, 16 if a < 16 else 32):
-            n = num.copy()
-            n[a], n[b] = num[b], num[a]
-            if cost(n) < best:
-                best, num = cost(n), n
-    if best == start: break
-print('water: bitplane changes %.0f%%' % (100 * best / first))
+nb = np.array([[len(g) for g in r] for r in grp])
+used = nb > 0
+
+# Number the 32 colours so that a step of the sword (a pixel) flips few
+# bitplanes: a flip of a plane costs 32 cycles + 16 per byte, or 20 if it is
+# more than a bit there (see draw.S).  From sword to sword the bits that
+# differ are flipped, from or to the background those of the sword's colour
+# and those of the background's.
+flip = np.array([[32 + sum(20 if m & (m - 1) else 16 for m in g.values()) for g in r] for r in grp])
+bgi = np.array(idx).reshape(-1, 8)[:, ::-1]     # per byte, bit 0 first
+bgn = np.array([[np.bincount([bgi[off, b] for off, m in g.items() for b in range(8) if m >> b & 1],
+                             minlength=16) for g in r] for r in grp])
+pop = np.array([bin(i).count('1') for i in range(32)])
+def number(st, num):
+    SS, S, BB, BE = np.zeros((32, 32)), np.zeros(32), np.zeros(32), np.zeros((34, SCR))
+    for p in range(1, FW - SCR + 1):
+        now, old = st[:, p:p + SCR], st[:, p - 1:p - 1 + SCR]
+        ch = (now != old) & used
+        edge = ch & ((now == 0) | (old == 0))
+        w = flip * (2 if 250 <= p <= 400 else 1)        # (the most work is there)
+        np.add.at(SS, (now[ch & ~edge], old[ch & ~edge]), w[ch & ~edge])
+        np.add.at(S, (now + old)[edge], w[edge])
+        BE += edge * (2 if 250 <= p <= 400 else 1)
+    BB[:16] = (BE[:, :, None] * bgn).sum((0, 1)) * 15
+    cost = lambda n: (SS * pop[n[:, None] ^ n[None, :]]).sum() + ((S + BB) * pop[n]).sum()
+    best = cost(num)
+    while True:
+        start = best
+        for a in range(1, 32):          # (0 stays the border)
+            for b in range(a + 1, 32):
+                n = num.copy()
+                n[a], n[b] = num[b], num[a]
+                c = cost(n)
+                if c < best: best, num = c, n
+        if best == start: return num
+# And give up a little of the sword's colours for it: in each row the colours
+# with the smallest sum of (weighted) squared errors and SMOOTH * cycles
+SMOOTH = 4
+strip = np.array(strip).reshape(34, FW)
+true = np.array([[pal[v] for v in font[r * 400:r * 400 + SW]] for r in range(34)], float) * 255 / 63
+err = np.zeros((34, FW, 16))
+err[:, 158:158 + SW] = (((true[:, :, None] - (np.array(swpal) * 4 + 2)) * (.6, .8, .35)) ** 2).sum(-1)
+def smooth(num):
+    out = strip.copy()
+    n = num[16:]
+    for y in range(34):
+        w = SMOOTH * flip[y][used[y]].mean()
+        turn, end = w * pop[n[:, None] ^ n[None, :]], w * pop[n]
+        x = 0
+        while x < FW:
+            z = x
+            while strip[y, z]: z += 1
+            if z > x:
+                c, back = err[y, x] + end, []
+                for i in range(x + 1, z):
+                    t = c[:, None] + turn
+                    back.append(t.argmin(0))
+                    c = t.min(0) + err[y, i]
+                k = [int((c + end).argmin())]
+                for bk in back[::-1]: k.append(int(bk[k[-1]]))
+                out[y, x:z] = 16 + np.array(k[::-1])
+            x = z + 1
+    return out
+num, st = np.arange(32), strip
+for i in range(3):
+    num = number(st, num)
+    st = smooth(num)
+num = number(st, num)
 order = np.argsort(num)
-q = [q[i] for i in order[:16]]
-swpal = [swpal[i - 16] for i in order[16:]]
+colours = [tuple(v >> 2 for v in q[i]) if i < 16 else swpal[i - 16] for i in order]
 idx = [[int(num[v]) for v in r] for r in idx]
-strip = [int(num[v]) if v else 0 for v in strip]
+st = np.where(st > 0, num[st], 0)
 H = gfxconv.Header('water_data.h')
-H.array('bg', b''.join(gfxconv.planes(idx, 4, width=320)))
-H.array('bgpal', gfxconv.pal6(q))
-H.array('swmask', strip)
-H.define('FW', FW)
-open(os.path.join(out, 'water_fw.i'), 'w').write('FW = %d\n' % FW)
-H.array('swpal', [c for col in swpal for c in col])
-bgidx = idx
-# first and last column of the sword in each row of the strip
-ext = [[x for x in range(FW) if strip[r * FW + x]] for r in range(34)]
-H.array('swext', [v for e in ext for v in (e[0], e[-1])], 's16')
-# maps: only the scroll buffer pixels that show somewhere: column, bytes
-# that follow, then pairs (byte offset, bit | background * 2 << 8).  Index:
-# for every 8th column of each row (and the row's end) the word offset in
-# the map and the number of pixels before
-for t, m in enumerate(maps, 1):
-    n = 0
-    o = []
-    ix = []
-    for k in range(158 * 34):
-        x = k % 158
-        if x % 8 == 0:
-            ix += [len(o), n]
-        if m[k]:
-            o += [x, len(m[k]) * 4]
-            n += 1
-            for p in m[k]:
-                o += [(p // 320) * 40 + (p % 320) // 8, (7 - (p % 8)) | (bgidx[p // 320][p % 320] << 9)]
-        if x == 157:
-            ix += [len(o), n]
-    H.array('wmap%d' % t, o, 'u16')
-    H.array('wix%d' % t, ix, 'u16')
+bgp = b''.join(gfxconv.planes(idx, 5, width=320))
+H.raw('static u8 bg[%d] CHIPDATA __attribute__((aligned(8))) = {%s};\n' % (len(bgp), ','.join(map(str, bgp))))
+H.array('wpal', [v for c in colours for v in c])
+H.define('STEPS', FW - SCR)
+H.define('SCR', SCR)
+# where the colour changes in each row of the strip: column, and what
+# changes: the bits that differ, or 32 + the sword's colour if the other is
+# the background
+H.array('wedge', [v for r in st for x in range(1, FW) if r[x] != r[x - 1]
+                  for v in (x, r[x] ^ r[x - 1] if r[x] and r[x - 1] else 32 + r[x] + r[x - 1])], 'u16')
+H.array('wedges', [int((r[1:] != r[:-1]).sum()) for r in st], 'u16')
+# the first and last column that shows anywhere, for each row
+H.array('wcols', [int(np.flatnonzero(r)[i]) for r in nb for i in (0, -1)], 'u8')
+# the map: number of words for each pixel, then their offsets and bits
+words = []
+for r in grp:
+    for g in r:
+        w = {}
+        for off, m in g.items(): w[off & ~1] = w.get(off & ~1, 0) | (m if off & 1 else m << 8)
+        words.append(sorted(w.items()))
+H.array('wcount', [len(w) for w in words], 'u8')
+H.array('woff', [o for w in words for o, _ in w], 'u16')
+H.array('wmask', [m for w in words for _, m in w], 'u16')
+# the size of the code made from it (4 bytes for a flip of one bit, else 6;
+# 2 at the end of a pixel's)
+size = [0] * 34
+for i, w in enumerate(words):
+    size[i // SCR] += 4
+    for off, m in w:
+        for f in [m] + [m & (bgp[k * 8000 + off] << 8 | bgp[k * 8000 + off + 1]) for k in range(5)]:
+            if f: size[i // SCR] += 6 if f & (f - 1) else 4
+assert max(size) < 32768
+H.define('WCODE', sum(size))
+print('water: %d KB of code' % (sum(size) >> 10))
 H.write(out)

@@ -93,6 +93,14 @@ typedef signed int s32;
 #define R_DDFSTOP 0x094
 #define R_COLOR00 0x180
 #define R_SPR0PTH 0x120
+#define R_SPR0POS 0x140
+#define R_SPR0CTL 0x142
+#define R_SPR0DATA 0x144
+#define R_SPR0DATB 0x146
+#define R_SPR1POS 0x148
+#define R_SPR1CTL 0x14a
+#define R_SPR1DATA 0x14c
+#define R_SPR1DATB 0x14e
 #define R_COPJMP2 0x08a
 #define R_COP2LCH 0x084
 #define R_INTREQ  0x09c

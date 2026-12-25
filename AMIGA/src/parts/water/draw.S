@@ -1,86 +1,97 @@
 | RAYSCRL: the sword's reflections.
 |
-| void ray_draw(const struct run *r, u8 *screen)
-|   r: runs of scroll buffer pixels: map, sword strip (0 or colour 16-31) at
-|   the row's position now and when this map was last drawn, number of
-|   pixels (0 ends the list).  The map has for each pixel its column, the
-|   bytes that follow, and the screen pixels it shows at: (byte offset,
-|   bit | background colour * 2 << 8).  Where a pixel's colour changed, its
-|   screen pixels get the bits that differ flipped (colour = the sword's,
-|   or the background's where it has gone).
+| void water_step(const struct row *rows, u8 *mid)
+|   One step of the sword (a pixel).  Per row of the scroll buffer:
+|   struct row { u16 *edge, *end;    the places where the strip's colour
+|                                    changes that show in this row
+|                const u16 *tab;     by a place's first word: where the code
+|                                    of the pixel it is at now begins
+|                u8 *code; }
+|   Behind the last row edge is 0.
+|
+|   A pixel of the scroll buffer has code that flips one bitplane at the
+|   screen pixels it shows at (from a1 on), and code that flips the
+|   background's bits there in all planes (from a6, the middle of the
+|   screen); both jump to a2 at the end.  A place is (column * 4, offset of
+|   its handler), and a handler flips the planes that change.
 
 PL = 8000
 
 	.text
-	.globl	ray_draw
-ray_draw:
+	.globl	water_step
+water_step:
 	movem.l	d2-d7/a2-a6,-(sp)
-	move.l	48(sp),a6
-	move.l	52(sp),a1
-.Lrun:	movem.l	(a6)+,a0/a2-a3
-	move.w	(a6)+,d7
-	beq	.Lend
-	subq.w	#1,d7
-.Lpix:	move.w	(a0)+,d6		| column
-	move.w	(a0)+,d3
-	move.b	0(a2,d6.w),d0
-	cmp.b	0(a3,d6.w),d0
-	bne.s	.Lchg
-	add.w	d3,a0
-	dbra	d7,.Lpix
-	bra.s	.Lrun
-.Lchg:	lsr.w	#2,d3
-	subq.w	#1,d3
-	moveq	#0,d1
-	move.b	0(a3,d6.w),d1		| old colour
-	beq.s	.Lone
-	tst.b	d0
-	beq.s	1f
-	| sword before and now: the same bits for all screen pixels
-	eor.b	d0,d1
-	add.w	d1,d1
-	move.w	.Lat(pc,d1.w),d1
-	jmp	.Lat(pc,d1.w)
-	| sword and background: depends on the pixel
-.Lone:	move.b	d0,d1
-1:	add.w	d1,d1
-.Lp:	move.w	(a0)+,d4
-	lea	0(a1,d4.w),a5
-	moveq	#0,d5
-	move.b	(a0)+,d5
-	move.b	(a0)+,d2
-	eor.w	d1,d5
-	move.w	.Lbt-32(pc,d5.w),d5
-	jmp	.Lbt(pc,d5.w)
-.Lbt:
-	.irp	c,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-	.word	.Lb\c-.Lbt
-	.endr
-.Lat:	.word	0
-	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-	.word	.La\c-.Lat
-	.endr
-.Lend:	movem.l	(sp)+,d2-d7/a2-a6
+	move.l	48(sp),a0
+	move.l	52(sp),a6
+	moveq	#1,d0
+	moveq	#2,d1
+	moveq	#4,d2
+	moveq	#8,d3
+	moveq	#16,d4
+	moveq	#32,d5
+	moveq	#64,d6
+	move.w	#128,d7
+.Lrow:	move.l	(a0)+,a4
+	cmp.w	#0,a4
+	beq.s	.Ldone
+	move.l	(a0)+,a1
+	movem.l	(a0)+,a3/a5
+	cmp.l	a4,a1
+	beq.s	.Lrow
+	move.l	a0,-(sp)
+	move.l	a1,-(sp)
+	move.w	2(a1),-(sp)
+	move.w	#.Lend-handlers,2(a1)	| ends the row
+.Lnext:	move.w	(a4)+,a1
+	move.w	(a4)+,a0
+	jmp	handlers(pc,a0.w)
+.Ldone:	movem.l	(sp)+,d2-d7/a2-a6
 	rts
+
+handlers:
+.Lend:	move.w	(sp)+,d7
+	move.l	(sp)+,a1
+	move.w	d7,2(a1)
+	move.w	#128,d7
+	move.l	(sp)+,a0
+	bra.s	.Lrow
+
+	| flips the planes of \c at the pixel a0
 	.macro	FLIP c
+	.set	todo,\c
 	.irp	p,0,1,2,3,4
-	.if	(\c>>\p)&1
-	bchg	d2,\p*PL(a5)
+	.if	(todo>>\p)&1
+	.set	todo,todo&~(1<<\p)
+	lea	(\p*PL-5*PL/2)(a6),a1
+	.if	todo
+	lea	1f(pc),a2
+	.else
+	lea	.Lnext(pc),a2
+	.endif
+	jmp	(a0)
+1:
 	.endif
 	.endr
 	.endm
-	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-.La\c:	move.w	(a0)+,d4
-	lea	0(a1,d4.w),a5
-	move.w	(a0)+,d2
+
+	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+.Ls\c:	move.w	0(a3,a1.w),a0
+	add.l	a5,a0
 	FLIP	\c
-	dbra	d3,.La\c
-	dbra	d7,.Lpix
-	bra	.Lrun
+.Lb\c:	move.w	2(a3,a1.w),a0
+	add.l	a5,a0
+	lea	.Ls\c(pc),a2
+	jmp	(a0)
 	.endr
-	.irp	c,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-.Lb\c:	FLIP	\c
-	dbra	d3,.Lp
-	dbra	d7,.Lpix
-	bra	.Lrun
+
+	.section .rodata
+	.globl	water_handlers
+water_handlers:
+	.word	0
+	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+	.word	.Ls\c-handlers
+	.endr
+	.word	0
+	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+	.word	.Lb\c-handlers
 	.endr

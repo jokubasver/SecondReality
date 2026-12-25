@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""JPLOGO: the picture at 7 widths (136..232 pixels), 32 colours, stored
+"""JPLOGO: the picture at 13 widths (164..224 pixels), 32 colours, stored
 so that the copper can pick any row of any width with a modulo jump:
-row group g: for each plane: the 7 widths, 32 bytes (256 pixels) each,
+row group g: for each plane: the 13 widths, 32 bytes (256 pixels) each,
 the picture centred.  Group 0 and the last group are empty."""
 import sys, os, struct
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../tools'))
@@ -19,16 +19,25 @@ pal[64] = (0, 0, 0)
 src = Image.new('RGB', (184, 400))
 src.putdata([tuple(min(255, c * 255 // 63) for c in pal[v if v else 64]) for r in rows for v in r[70:254]])
 base = src.resize((184, 200), Image.BOX)
-# bounce: 13 widths 8 pixels apart at 100 rows; at rest: the 184 pixel
+# bounce: 13 widths 5 pixels apart at 100 rows, without the white frame (a
+# sprite's, which also cuts off what is too wide); at rest: the 184 pixel
 # picture at all 200 rows, packed 13 rows per group (all groups have the
 # same plane stride, so one modulo per line moves every plane)
 NV = 13
-WID = [136 + 8 * v for v in range(NV)]
+WID = [164 + 5 * v for v in range(NV)]
 BROWS = 100
-versions = [src.resize((wv, BROWS), Image.BOX) for wv in WID]
-# shared palette from the base picture, colour 0 black
+inner = np.array(src)
+assert (inner[:, [0, 1, 183]] == 255).all()
+inner[:, :2], inner[:, 183] = inner[:, 2:3], inner[:, 182]
+inner = Image.fromarray(inner)
+versions = [inner.resize((wv, BROWS), Image.BOX) for wv in WID]
+# shared palette from the base picture, colours 0 and 17 black, 18 white (the
+# sprites' colours)
 cols = [tuple(int(v) for v in c) for c in
-        quant.choose_palette(np.array(base, float), 32, fixed=((0, 0, 0),))]
+        quant.choose_palette(np.array(base, float), 31, fixed=((0, 0, 0), (255, 255, 255)))]
+white = cols.index((255, 255, 255))
+cols[white], cols[17] = cols[17], cols[white]
+cols.insert(17, (0, 0, 0))
 
 
 def rows256(im):
@@ -70,6 +79,8 @@ H = gfxconv.Header('jplogo_data.h')
 H.array('jpic', b''.join(G), chip=True)
 H.array('jpal', gfxconv.pal6(cols))
 H.define('NV', NV)
+H.define('WID0', WID[0])
+H.define('WIDSTEP', WID[1] - WID[0])
 H.define('GROUP', NV * 32 * 5)
 H.define('BROWS', BROWS)
 H.define('FGROUP0', FG0)
