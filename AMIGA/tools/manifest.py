@@ -9,8 +9,7 @@ MIXMASK = _os.environ.get('MIXMASK', '0')
 # name, module, stream start orders, sample budget, extra converter options
 MUSIC = [
     ('mus0', '../MAIN/MUSIC0.S3M', '0,18', 200000, ['--mixmask', MIXMASK, '--all8', '214']),
-    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--prio', 'tools/mus1_prio.json', '--trim-order', '92',
-                                                 '--mixmask', MIXMASK, '--all8', '214']),
+    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--trim-order', '92', '--mixmask', MIXMASK, '--all8', '214']),
 ]
 
 # part directories under src/parts

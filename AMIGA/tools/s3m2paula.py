@@ -30,7 +30,8 @@ def st3_period(note, c2spd):
     o, n = note >> 4, note & 15
     if n > 11 or c2spd == 0:
         return None
-    return 8363 * 16 * (NT[n] >> o) // c2spd
+    # (the 16 before the shift: high notes would be up to 60 cents sharp)
+    return 8363 * ((NT[n] * 16) >> o) // c2spd
 
 
 def period_hz(p):
@@ -181,13 +182,13 @@ class Emu:
         if cmd in (4, 11, 12):          # volume slide (every tick in ST3.00)
             x, y = info >> 4, info & 15
             if y == 0:
-                if t or True: v.vol += x
-            elif x == 0:
-                v.vol -= y
-            elif y == 15:
+                v.vol += x
+            elif y == 15 and x:
                 if t == 0: v.vol += x
             elif x == 15:
                 if t == 0: v.vol -= y
+            else:
+                v.vol -= y              # (also with x set, as in DD7)
             v.vol = max(0, min(64, v.vol))
         if cmd in (5, 6):               # portamento down / up
             x, y = info >> 4, info & 15
@@ -318,6 +319,29 @@ def simulate(mod, start_order, max_ticks=200000, stop_order=None):
 
 
 # ---------------------------------------------------------------- resampling
+EMPHASIS = 9.0                  # treble lift, at most this many dB (0 = off)
+A500_FC = 4421.0                # corner of the A500's fixed output filter
+
+
+def emphasise(y, rate, lb=None, ll=0):
+    """Treble lift that makes up for the A500's one-pole output filter (which
+    is always on, unlike the "LED" filter) and for the droop of Paula's
+    sample and hold, for a sample normally played at 'rate' Hz."""
+    n = len(y)
+    pad = 256
+    if lb is not None:
+        tail = np.concatenate([y[lb:lb + ll]] * (pad // ll + 2))[:pad]
+    else:
+        tail = np.zeros(pad)
+    x = np.concatenate([np.zeros(pad), y, tail])
+    f = np.fft.rfftfreq(len(x), 1.0 / rate)
+    h = (1 + 1j * f / A500_FC) / np.sinc(f / rate)
+    top = 10 ** (EMPHASIS / 20.0)
+    m = np.abs(h)
+    h *= (m ** -8.0 + top ** -8.0) ** (-1 / 8.0) / m
+    return np.fft.irfft(np.fft.rfft(x) * h, len(x))[pad:pad + n]
+
+
 def sinc_resample(x, ratio, loopbeg=None, looplen=None, taps=16):
     """Resample signed float array x by ratio (<1 shrinks).  If looped, the
     signal is extended with loop repetitions so the filter sees continuity."""
@@ -419,11 +443,16 @@ def build_samples(mod, sims, budget, verbose=True):
             y = sinc_resample(x, r)
             if len(y) & 1: y = np.concatenate([y, [0]])
             newlb = newll = 0
+        if EMPHASIS and len(y) > 16:
+            y = emphasise(y, float(np.median(used[k])) * r, newlb if newll else None, newll)
         # normalise towards full scale (less quantisation noise), Paula
-        # volume compensates; limited so that typical volumes stay >= 16
+        # volume compensates; limited so that typical volumes stay >= 16.
+        # Below 1 (peaks of the emphasised treble) as far as the loudest
+        # note leaves room in the volume register; what is left is clipped
         peak = max(1.0, float(np.max(np.abs(y))) if len(y) else 1.0)
         medvol = float(np.median(vols.get(k, [64])))
-        g = max(1.0, min(127.0 / peak, GAIN_MAX, medvol / 16.0))
+        g = min(127.0 / peak, GAIN_MAX, max(1.0, medvol / 16.0))
+        g = max(g, float(np.max(vols.get(k, [64]))) / 64.0)
         y = np.clip(np.round(y * g), -128, 127).astype(np.int8)
         if len(y) < 2:
             y = np.zeros(2, dtype=np.int8)
@@ -871,6 +900,9 @@ def main():
             al = alloc_all(ticks, chmap)
         elif a.old_alloc:
             al = allocate(mod, ticks, table, chmap)
+        elif not a.mixmask and not a.prio:
+            import opt_alloc
+            al = opt_alloc.allocate(mod, ticks, table, chmap)
         else:
             import paula_alloc
             al = paula_alloc.allocate(mod, ticks, table, chmap,

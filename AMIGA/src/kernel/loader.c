@@ -40,7 +40,12 @@ static volatile int q_head, q_tail;
 u8 *k_ramdisk __attribute__((section(".data"))) = 0;
 #define RAM_CHUNK 12288                /* bytes copied per frame */
 
-volatile int k_loader_wanted_disk;   /* nonzero while waiting for a disk swap */
+/* nonzero while waiting for a disk swap: disk number, 3 = the disk 2 found
+ * belongs to another version of the demo */
+volatile int k_loader_wanted_disk;
+static u32 version;                  /* of the disk 1 that was started */
+static int tries, wrong_version;
+static int no_df1;
 volatile u32 k_loader_errors;
 
 /* ---- drive control (CIA-B PRB, active low) ---- */
@@ -60,15 +65,22 @@ static void drive_motor(int on)
     L.motor = on;
 }
 
-/* Switches to the other drive (used while looking for a disk). */
-static void other_drive(void)
+/* The wanted disk is not in this drive: tries the other one, asks for the
+ * disk once both have been tried. */
+static void other_drive(int want)
 {
+    if (wrong_version) wrong_version--;
+    if (++tries >= 2 || no_df1)
+        k_loader_wanted_disk = wrong_version ? 3 : want;
+    L.disk = -1;
+    L.cached_track = -1;
+    L.state = S_IDLE;
+    if (no_df1)
+        return;
     drive_motor(0);
     drv_cyl[drv] = L.cyl;
     drv ^= 1;
     L.cyl = drv_cyl[drv];
-    L.disk = -1;
-    L.cached_track = -1;
 }
 
 static void drive_side(int head)
@@ -270,7 +282,7 @@ void k_loader_step(void)
                 k_loader_errors++;
                 L.cyl = -1;
                 if (r->disk != L.disk)
-                    other_drive();     /* maybe the disk is in the other drive */
+                    other_drive(r->disk);  /* maybe it is in the other drive */
                 L.disk = -1;
                 L.state = S_IDLE;
             }
@@ -292,18 +304,21 @@ void k_loader_step(void)
         }
         L.cached_track = L.want_track;
         if (r->disk != L.disk) {
-            u32 id = *(u32 *)(trackbuf + 1020);
-            if (id == DISK_ID(r->disk)) {
-                L.disk = r->disk;
-                k_loader_wanted_disk = 0;
-            } else {
-                L.disk = -1;
-                L.cached_track = -1;
-                k_loader_wanted_disk = r->disk;
-                other_drive();
-                L.state = S_IDLE;
+            u32 ver = *(u32 *)(trackbuf + 1016);
+            int ok = *(u32 *)(trackbuf + 1020) == DISK_ID(r->disk);
+            if (ok && !version)
+                version = ver;         /* the first disk identified is disk 1 */
+            if (ok && ver != version) {
+                /* parts of another build would crash with this kernel */
+                wrong_version = 3;
+                ok = 0;
+            }
+            if (!ok) {
+                other_drive(r->disk);
                 return;
             }
+            L.disk = r->disk;
+            k_loader_wanted_disk = tries = wrong_version = 0;
         }
         serve_from_cache(r);
         if (r->len == 0) goto finished;
@@ -318,7 +333,14 @@ void k_loader_step(void)
             L.state = S_STEP;
             return;
         }
-        if (--L.wait <= 0) {           /* no track 0 signal: assume there */
+        if (--L.wait <= 0 && drv && r->disk != L.disk) {
+            no_df1 = 0;                /* no track 0 signal: no such drive */
+            L.cyl = 0;
+            other_drive(r->disk);
+            no_df1 = 1;
+            return;
+        }
+        if (L.wait <= 0) {             /* no track 0 signal: assume there */
             L.cyl = 0;
             L.state = S_STEP;
             return;

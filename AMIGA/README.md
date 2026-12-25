@@ -30,6 +30,10 @@ Disk 1 holds the kernel, music 0 (intro) and music 1, and the parts up to
 TECHNO; disk 2 holds the rest and music 0 again for the end.  With one
 drive the demo asks for disk 2; with a second drive it reads DF1.
 
+The parts on disk 2 only work with the kernel of the same build.  Both boot
+blocks carry a version number, and the demo says "wrong version of disk 2"
+instead of starting one from another build.
+
 ## WHDLoad
 
 The build also writes `build/whdload/SecondReality` (`SecondReality.slave`,
@@ -82,22 +86,23 @@ The 8 channel S3M modules are played by a converter
 as a stream of Paula register writes; the DIS music sync calls
 (`dis_musplus`, `dis_sync`, frame counters) are kept.
 
-- Voices to channels (`tools/paula_alloc.py`): whole notes are assigned
-  to the 4 channels with lookahead; a note keeps its channel until it ends
-  or fades, echo/doubling voices count less, a voice prefers its own
-  stereo side.
-- MUSIC1 uses note priorities taken from Estrayk's (unfinished) 4 channel
-  Protracker arrangement, "second reality 6.mod" (modland.com,
-  pub/modules/Protracker/Estrayk): `tools/expert_prio.py` aligns it with
-  the S3M and records which notes it keeps (`tools/mus1_prio.json`); the
-  rest of the song uses keep rates per channel and sample learnt from it.
+- Voices to channels (`tools/opt_alloc.py`, `tools/valloc.c`): 4 of the 8
+  voices can sound at a time.  Every voice is analysed in 24 frequency
+  bands, and a search over the whole song finds the choice whose loudness in
+  each band and ear stays closest to the full mix, so voices that others
+  mask are dropped first.  Leaving out a note, cutting it short or starting
+  it late costs extra.  (`paula_alloc.py`, the earlier note by note choice,
+  is still used for `MIXMASK` builds and with `--prio`, the note priorities
+  from Estrayk's 4 channel arrangement, see `tools/expert_prio.py`.)
 - Phase-inverted sample copies (the S3Ms' Dolby Surround trick) are played
   as the original sample.
 - Samples are resampled to fit the budget (MUSIC0 200 KB, MUSIC1 320 KB)
   and normalised, with Paula volume compensating.  The MUSIC1 bank keeps
   the samples heard until late in the song first and is cut to 128 KB at
   order 92, which makes room for the last parts.
-- The audio filter ("LED") is switched off.
+- The audio filter ("LED") is switched off.  The A500 has a second low-pass
+  at 4.4 kHz that is always on; the samples' treble is raised to make up for
+  it (`EMPHASIS` in `s3m2paula.py`).
 
 Software mixer (`src/kernel/mixer.c`/`mixasm.S`): only used with WHDLoad's
 `CUSTOM1` option, where it plays all 8 voices, two per Paula channel, from

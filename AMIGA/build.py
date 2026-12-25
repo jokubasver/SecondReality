@@ -5,7 +5,7 @@ Build script for the Second Reality Amiga port.
   python3 build.py            build everything -> build/SecondReality1.adf, ...2.adf
   python3 build.py --test X   boot straight into part X (for quick testing)
 """
-import os
+import os, zlib
 import shutil, sys, subprocess, struct, glob, argparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -82,7 +82,7 @@ def build_music():
         out = os.path.join(B, 'music', name)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         deps = [os.path.join(ROOT, s3m), os.path.join(ROOT, 'tools/s3m2paula.py'),
-                os.path.join(ROOT, 'tools/paula_alloc.py'), os.path.join(ROOT, 'tools/manifest.py')]
+                os.path.join(ROOT, 'tools/opt_alloc.py'), os.path.join(ROOT, 'tools/valloc.c'), os.path.join(ROOT, 'tools/manifest.py')]
         deps += [os.path.join(ROOT, o) for o in opts if o.endswith('.json')]
         if newer(out + '.smp', deps):
             for f in glob.glob(out + '*'):
@@ -194,10 +194,13 @@ def make_disks():
          os.path.join(ROOT, 'src/kernel/boot.S')])
     run([OBJCOPY, '-O', 'binary', bb, bb + '.bin'])
     code = bytearray(open(bb + '.bin', 'rb').read())
-    code += bytes(1008 - len(code)) + struct.pack('>I', 0x53524401)  # id at 1020
-    disks[1][0:1024] = mkadf.make_bootblock(bytes(code))
     disks[1][1024:1024 + ksize] = kernel
-    struct.pack_into('>I', disks[2], 1020, 0x53524402)
+    # version at 1016 (the parts on disk 2 only work with the kernel of the
+    # same build: the loader compares it), disk id at 1020
+    version = zlib.crc32(disks[2], zlib.crc32(disks[1])) | 1
+    code += bytes(1004 - len(code)) + struct.pack('>II', version, 0x53524401)
+    disks[1][0:1024] = mkadf.make_bootblock(bytes(code))
+    struct.pack_into('>II', disks[2], 1016, version, 0x53524402)
     for n in (1, 2):
         if used[n] or n == 1:
             p = os.path.join(B, 'SecondReality%d.adf' % n)

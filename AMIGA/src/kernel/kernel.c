@@ -753,15 +753,48 @@ void kmain(void)
 /* ----------------------------------------------------- disk swapping */
 #include "kmsg.h"
 extern int k_loader_current_disk(void);
-static u32 diskcop[24];
 
-/* Makes sure disk n is in the drive, asking for it if necessary.  Music
+/* Shows message n: the bitmaps are 160x12, enlarged to twice that here. */
+static void show_msg(int n, u16 bg)
+{
+    static u32 cop[24];
+    static u8 pix[40 * KMSG_H];
+    const u8 *s = kmsg + n * (20 * KMSG_H / 2);
+    u8 *d = pix;
+    u32 *c = cop;
+    int x, y, b;
+    for (y = 0; y < KMSG_H / 2; y++, s += 20, d += 80)
+        for (x = 0; x < 20; x++) {
+            u16 w = 0;
+            for (b = 0; b < 8; b++)
+                if (s[x] & (1 << b)) w |= 3 << (b + b);
+            ((u16 *)d)[x] = ((u16 *)d)[x + 20] = w;
+        }
+    *c++ = CMOVE(R_DIWSTRT, 0x2c81);
+    *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
+    *c++ = CMOVE(R_DDFSTRT, 0x0038);
+    *c++ = CMOVE(R_DDFSTOP, 0x00d0);
+    *c++ = CMOVE(R_BPL1MOD, 0);
+    *c++ = CMOVE(R_BPLCON1, 0);
+    *c++ = CMOVE(R_BPLCON0, 0x0200);
+    *c++ = CMOVE(R_COLOR00, bg);
+    *c++ = CMOVE(R_COLOR00 + 2, 0xeef);
+    *c++ = CMOVE(R_BPL1PTH, (u32)pix >> 16);
+    *c++ = CMOVE(R_BPL1PTH + 2, (u32)pix & 0xffff);
+    *c++ = CWAIT(0x2c + 120, 0x07);
+    *c++ = CMOVE(R_BPLCON0, 0x1200);
+    *c++ = CWAIT(0x2c + 120 + KMSG_H, 0x07);
+    *c++ = CMOVE(R_BPLCON0, 0x0200);
+    *c++ = CEND;
+    COP1LC = (u32)cop;
+}
+
+/* Makes sure disk n is in a drive, asking for it if necessary.  Music
  * keeps playing. */
 void k_need_disk(int n)
 {
     volatile int done = 0;
     static u8 tmp[4];
-    const u8 *msg = n == 2 ? kmsg_disk2 : kmsg_disk1;
     const void *prev = cur_copper;
     int shown = 0;
     if (k_loader_current_disk() == n)
@@ -769,26 +802,10 @@ void k_need_disk(int n)
     /* reading one byte from disk n makes the loader identify the disk */
     k_loader_queue(n, 1024 + 512 * 11 - 4, 2, tmp, &done);
     while (!done) {
-        if (k_loader_wanted_disk && !shown) {
-            u32 *c = diskcop;
-            *c++ = CMOVE(R_DIWSTRT, 0x2c81);
-            *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
-            *c++ = CMOVE(R_DDFSTRT, 0x0038);
-            *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-            *c++ = CMOVE(R_BPL1MOD, 0);
-            *c++ = CMOVE(R_BPLCON1, 0);
-            *c++ = CMOVE(R_BPLCON0, 0x0200);
-            *c++ = CMOVE(R_COLOR00, 0x000);
-            *c++ = CMOVE(R_COLOR00 + 2, 0xccd);
-            *c++ = CMOVE(R_BPL1PTH, (u32)msg >> 16);
-            *c++ = CMOVE(R_BPL1PTH + 2, (u32)msg & 0xffff);
-            *c++ = CWAIT(0x2c + 120, 0x07);
-            *c++ = CMOVE(R_BPLCON0, 0x1200);
-            *c++ = CWAIT(0x2c + 120 + KMSG_H, 0x07);
-            *c++ = CMOVE(R_BPLCON0, 0x0200);
-            *c++ = CEND;
-            COP1LC = (u32)diskcop;
-            shown = 1;
+        int w = k_loader_wanted_disk;  /* 1, 2: insert it; 3: wrong version */
+        if (w && w != shown) {
+            show_msg(w, w == 3 ? 0x400 : 0);
+            shown = w;
         }
     }
     if (shown) {
@@ -802,28 +819,11 @@ void k_need_disk(int n)
 void k_check_chip(void)
 {
     volatile u32 *lo = (volatile u32 *)0x20000, *hi = (volatile u32 *)0xa0000;
-    u32 *c = diskcop;
     *lo = 0x12345678;
     *hi = 0x5a5aa5a5;
     if (*hi == 0x5a5aa5a5 && *lo == 0x12345678)
         return;
-    *c++ = CMOVE(R_DIWSTRT, 0x2c81);
-    *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
-    *c++ = CMOVE(R_DDFSTRT, 0x0038);
-    *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-    *c++ = CMOVE(R_BPL1MOD, 0);
-    *c++ = CMOVE(R_BPLCON1, 0);
-    *c++ = CMOVE(R_BPLCON0, 0x0200);
-    *c++ = CMOVE(R_COLOR00, 0x400);
-    *c++ = CMOVE(R_COLOR00 + 2, 0xfff);
-    *c++ = CMOVE(R_BPL1PTH, (u32)kmsg_chip >> 16);
-    *c++ = CMOVE(R_BPL1PTH + 2, (u32)kmsg_chip & 0xffff);
-    *c++ = CWAIT(0x2c + 120, 0x07);
-    *c++ = CMOVE(R_BPLCON0, 0x1200);
-    *c++ = CWAIT(0x2c + 120 + KMSG_H, 0x07);
-    *c++ = CMOVE(R_BPLCON0, 0x0200);
-    *c++ = CEND;
-    COP1LC = (u32)diskcop;
+    show_msg(0, 0x400);
     for (;;)
         ;
 }
