@@ -11,95 +11,135 @@ DMACONR	=	0x002
 
 	.text
 
-| void va_points(struct va_pt *p, struct va_scr *s, int n, int adv, const u16 *row)
-|   moves n > 0 points on by adv (0 to 2) fields and works out where they
-|   are on the screen: y, x, offset of the word, BLTCON0
-	.macro	POINTS adv
-	.if	\adv == 0
-1:	movem.w	(a0)+,d0-d1
-	addq.l	#4,a0
-	.else
-1:	movem.w	(a0)+,d0-d3		| x, y (1/64 pixel), change per field
-	add.w	d2,d0
-	add.w	d3,d1
-	.if	\adv > 1
-	add.w	d2,d0
-	add.w	d3,d1
-	.endif
-	move.w	d0,-8(a0)
-	move.w	d1,-6(a0)
-	.endif
-	add.w	d5,d0
-	add.w	d5,d1
-	asr.w	#6,d0
-	asr.w	#6,d1
-	move.w	d1,(a1)+
-	move.w	d0,(a1)+
-	add.w	d1,d1
-	move.w	0(a2,d1.w),d1
-	move.w	d0,d2
-	lsr.w	#4,d0
-	add.w	d0,d0
-	add.w	d0,d1
-	move.w	d1,(a1)+
-	ror.w	#4,d2
-	and.w	d6,d2
-	or.w	d7,d2
-	move.w	d2,(a1)+
-	dbra	d4,1b
-	.endm
+| Points: struct va_pt { u32 pos, speed; }, x in the upper word (1/128 pixel),
+| y in the lower one (1/256 pixel), both plus half a pixel; one addition
+| moves both.
 
+| void va_points(struct va_pt *p, int n, int adv)
+|   moves n > 0 points (and up to 3 more) on by adv (1 or 2) fields
 	.globl	va_points
 va_points:
-	movem.l	d2-d7/a2,-(sp)
-	movem.l	32(sp),a0-a1
-	move.l	40(sp),d4
-	move.l	44(sp),d0
-	move.l	48(sp),a2
-	subq.w	#1,d4
-	moveq	#32,d5
-	move.w	#0xf000,d6
-	move.w	#0x0b4a,d7
-	tst.w	d0
-	beq	.Lnone
-	subq.w	#1,d0
-	bne	.Ltwo
-	POINTS	1
-	movem.l	(sp)+,d2-d7/a2
+	move.l	4(sp),a0
+	move.l	8(sp),d1
+	addq.w	#3,d1
+	lsr.w	#2,d1
+	subq.w	#1,d1
+	cmp.w	#1,14(sp)
+	bne.s	2f
+1:	.rept	4
+	move.l	(a0)+,d0
+	add.l	(a0)+,d0
+	move.l	d0,-8(a0)
+	.endr
+	dbra	d1,1b
 	rts
-.Lnone:	POINTS	0
-	movem.l	(sp)+,d2-d7/a2
-	rts
-.Ltwo:	POINTS	2
-	movem.l	(sp)+,d2-d7/a2
+2:	.rept	4
+	move.l	(a0)+,d0
+	move.l	(a0)+,a1
+	add.l	a1,d0
+	add.l	a1,d0
+	move.l	d0,-8(a0)
+	.endr
+	dbra	d1,2b
 	rts
 
-| u16 *va_edges(const struct va_edge *e, int n, const struct va_scr *s, u16 *list)
+| const u8 *va_moves(const u8 *s, struct va_pt *p, u16 *way, int n,
+|                    const struct va_tab *t)
+|   A new key frame: the n > 0 points have arrived, which rounds them to
+|   whole pixels, and get their way to the next one.  Per point a byte: 0 = as
+|   before, x << 4 | y = change, 0x88 = x, y follow (+ 128).
+|   way: (x + 128) << 8 | y + 128; t: long speed_x[256], speed_y[256],
+|   word change[256] by the byte of the stream
+	.globl	va_moves
+va_moves:
+	movem.l	d2-d7/a2-a5,-(sp)
+	movem.l	44(sp),a0-a2
+	move.l	56(sp),d5
+	move.l	60(sp),a3		| speed_x
+	lea	1024(a3),a4		| speed_y
+	lea	1024(a4),a5		| change
+	move.l	#0xff80ff00,d6
+	move.l	#0x00400080,d7
+	subq.w	#1,d5
+	moveq	#0,d4
+1:	move.b	(a0)+,d4
+	bne.s	3f
+	addq.l	#2,a2
+2:	move.l	(a1),d1
+	and.l	d6,d1
+	or.l	d7,d1
+	move.l	d1,(a1)
+	addq.l	#8,a1
+	dbra	d5,1b
+	bra.s	9f
+3:	cmp.b	#0x88,d4
+	beq.s	5f
+	add.w	d4,d4
+	move.w	(a2),d0
+	add.w	0(a5,d4.w),d0
+	moveq	#0,d4
+4:	move.w	d0,(a2)
+	moveq	#0,d1
+	moveq	#0,d2
+	move.b	(a2)+,d1
+	move.b	(a2)+,d2
+	add.w	d1,d1
+	add.w	d1,d1
+	add.w	d2,d2
+	add.w	d2,d2
+	move.l	0(a3,d1.w),d0
+	add.l	0(a4,d2.w),d0
+	move.l	d0,4(a1)
+	bra.s	2b
+5:	move.b	(a0)+,d0
+	lsl.w	#8,d0
+	move.b	(a0)+,d0
+	bra.s	4b
+9:	movem.l	(sp)+,d2-d7/a2-a5	| (pointers are returned in a0)
+	rts
+
+| u16 *va_edges(const struct va_edge *e, int n, const struct va_pt *p,
+|               u16 *list, const struct va_scr *t)
 |   the blitter's registers for the lines of n > 0 edges:
 |   BLTCON0, BLTCON1, offset, BLTAPTL, BLTBMOD, BLTAMOD, BLTSIZE, planes.
 |   Lines go down, have one dot per row and leave out the last row, so the
 |   edges of a shape join up without gaps or double dots.
+|   t: word row[256] (offset), long column[320] (BLTCON0 << 16 | offset)
 	.globl	va_edges
 va_edges:
-	movem.l	d2-d7/a2-a4,-(sp)
-	move.l	40(sp),a0
-	move.l	44(sp),d7
-	move.l	48(sp),a1
-	move.l	52(sp),a4
+	movem.l	d2-d7/a2-a6,-(sp)
+	move.l	48(sp),a0
+	move.l	52(sp),d7
+	movem.l	56(sp),a1/a4/a5
+	lea	512(a5),a6
 	subq.w	#1,d7
 2:	movem.w	(a0)+,d0-d2		| two points, planes
 	lea	0(a1,d0.w),a2
 	lea	0(a1,d1.w),a3
-	movem.w	(a2),d3-d4		| y0, x0
-	movem.w	(a3),d5-d6		| y1, x1
+	moveq	#0,d3
+	moveq	#0,d5
+	move.w	(a2)+,d4		| x0
+	move.b	(a2),d3			| y0
+	move.w	(a3)+,d6		| x1
+	move.b	(a3),d5			| y1
+	lsr.w	#7,d4
+	lsr.w	#7,d6
 	sub.w	d3,d5
 	beq.s	8f			| level: no dots
 	bpl.s	3f
+	add.w	d5,d3
 	neg.w	d5
 	exg	d4,d6
-	move.l	a3,a2
-3:	move.w	6(a2),(a4)+		| BLTCON0
-	sub.w	d4,d6
+3:	sub.w	d4,d6			| to the right: columns
+	add.w	d3,d3
+	move.w	0(a5,d3.w),d3
+	add.w	d4,d4
+	add.w	d4,d4
+	move.l	0(a6,d4.w),d0
+	add.w	d0,d3			| offset
+	swap	d0
+	move.w	d0,(a4)+		| BLTCON0
+	tst.w	d6
 	bmi.s	5f
 	| to the right
 	cmp.w	d5,d6
@@ -113,20 +153,20 @@ va_edges:
 	bge.s	9f
 	moveq	#0x0b,d0		| mostly down, to the left
 7:	| d5 = rows > d6 = columns
-	move.w	d6,d3
+	move.w	d6,d1
 	add.w	d6,d6
 	sub.w	d5,d6			| 2 dx - dy
 	bpl.s	1f
 	or.w	#0x40,d0
 1:	move.w	d0,(a4)+		| BLTCON1
-	move.w	4(a2),(a4)+		| offset
+	move.w	d3,(a4)+		| offset
 	add.w	d6,d6
 	move.w	d6,(a4)+		| BLTAPTL = 4 dx - 2 dy
 	sub.w	d5,d6
 	sub.w	d5,d6
-	add.w	d3,d3
-	add.w	d3,d3
-	move.w	d3,(a4)+		| BLTBMOD = 4 dx
+	add.w	d1,d1
+	add.w	d1,d1
+	move.w	d1,(a4)+		| BLTBMOD = 4 dx
 	move.w	d6,(a4)+		| BLTAMOD = 4 dx - 4 dy
 	lsl.w	#6,d5
 	addq.w	#2,d5
@@ -136,26 +176,26 @@ va_edges:
 	bra.s	.Ldone
 9:	moveq	#0x17,d0		| mostly left
 6:	| d6 = columns >= d5 = rows
-	move.w	d5,d3
-	sub.w	d6,d3			| dy - dx <= 0
+	move.w	d5,d1
+	sub.w	d6,d1			| dy - dx <= 0
 	beq.s	1f
 	or.w	#0x40,d0
 1:	move.w	d0,(a4)+
-	move.w	4(a2),(a4)+
-	add.w	d3,d3
-	add.w	d3,d3
-	move.w	d3,(a4)+		| BLTAPTL: the steps down come as late
+	move.w	d3,(a4)+
+	add.w	d1,d1
+	add.w	d1,d1
+	move.w	d1,(a4)+		| BLTAPTL: the steps down come as late
 	add.w	d5,d5			| as possible, so row dy is never reached
 	add.w	d5,d5
 	move.w	d5,(a4)+		| BLTBMOD = 4 dy
-	move.w	d3,(a4)+		| BLTAMOD = 4 dy - 4 dx
+	move.w	d1,(a4)+		| BLTAMOD = 4 dy - 4 dx
 	lsl.w	#6,d6
 	addq.w	#2,d6
 	move.w	d6,(a4)+
 	move.w	d2,(a4)+
 	dbra	d7,2b
 .Ldone:	move.l	a4,a0			| (pointers are returned in a0)
-	movem.l	(sp)+,d2-d7/a2-a4
+	movem.l	(sp)+,d2-d7/a2-a6
 	rts
 
 | void va_lines(const u16 *list, const u16 *end, u8 *planes)

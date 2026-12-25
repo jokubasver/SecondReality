@@ -27,9 +27,10 @@ def amiga(c):
 
 class Colours:
     """Which colour slot (1..n) each original shade uses, frame by frame:
-    similar shades share a slot, mostly the one they had before."""
+    similar shades share a slot, mostly the one they had before.  vivid:
+    more weight for red and yellow, which are small but stand out."""
 
-    def __init__(self, maps, rgb, n, near=10.0, sticky=0.5):
+    def __init__(self, maps, rgb, n, near=10.0, sticky=0.5, vivid=0.0):
         from scipy.optimize import linear_sum_assignment
         self.n = n
         self.assign, self.pal = [], []
@@ -43,7 +44,7 @@ class Colours:
             for k in range(-2, 5):
                 if 0 <= t + k < len(used):
                     for c, a in used[t + k].items():
-                        w[c] = w.get(c, 0) + a ** 0.7 * 0.7 ** abs(k)
+                        w[c] = w.get(c, 0) + a ** 0.7 * 0.7 ** abs(k) * (1 + vivid * (max(rgb[c]) - min(rgb[c]) if rgb[c][0] > rgb[c][2] else 0) / 64)
             cl = [([c], v, np.array(rgb[c], float)) for c, v in w.items()]
             while len(cl) > 1:
                 best = None
@@ -340,6 +341,18 @@ def finish(T, w, h):
                 n += 1
             slot[s] = n
             used.add(n)
+        # the player moves all points up to the last one in use: when there
+        # are too many gaps, points from the end move there
+        free = sorted(set(range(max(used, default=-1) + 1)) - used)
+        if len(free) > 4 + len(used) // 16:
+            by = {n: s for s, n in slot.items()}
+            while free and free[0] < max(by):
+                n = max(by)
+                s = by.pop(n)
+                dd = sorted(set(dd) | {n})
+                slot[s] = free.pop(0)
+                by[slot[s]] = s
+                free = [f for f in free if f < max(by)]
         # screen points: the dot of an edge is the last pixel left of it
         f = lambda p: (max(p[0] - 1, 0), p[1])
         out.append(({slot[s]: f(pos[s]) for s in use}, {slot[s]: f(tgt[s]) for s in use},
@@ -396,13 +409,22 @@ def pace(F, planes, budget, run=8):
 
 
 def encode(F, pal, code, planes, step):
-    """-> byte streams: (palette, points, edges, deltas), number of keys.  See
+    """-> byte streams: palette, edges, points, moves; statistics.  See
     src/common/vecplay.c for the format."""
     S = [bytearray() for _ in range(4)]
     edges = []                          # in the player's order
     d = {}
     shown = [0] * len(pal[0])
     st = [0] * 4
+
+    def way(v, q):
+        a, b = v[0] - q[0], v[1] - q[1]
+        if -8 <= a <= 7 and -8 <= b <= 7 and (a, b) != (-8, -8):
+            st[0] += 1
+            return bytes(((a & 15) << 4 | b & 15,))
+        assert -128 <= v[0] <= 127 and -128 <= v[1] <= 127, v
+        st[1] += 1
+        return bytes((0x88, v[0] + 128, v[1] + 128))
     for k, (pos, tgt, ed, dead, op) in enumerate(F):
         c = [(code[s], c) for s, c in enumerate(pal[k]) if s and shown[s] != c]
         shown = list(pal[k])
@@ -411,31 +433,22 @@ def encode(F, pal, code, planes, step):
             S[0] += bytes((q << 4 | r, g << 4 | b))
         for r in rects(pos, tgt, ed, op, planes):
             S[0] += bytes(r)
-        # points that end, new points
         gone = set(dead)
-        S[1].append(len(dead))
-        S[1] += bytes(dead)
-        new = sorted(s for s in pos if s in gone or s not in d)
-        hi = [s for s in new if pos[s][0] > 255]
-        S[1] += bytes((len(new) - len(hi), len(hi)))
-        for s in new:
-            S[1] += bytes((pos[s][0] & 255, pos[s][1]))
-        # edges: gaps between those that go, then the new ones by mask
-        dl, last, nedges = bytearray(), -1, []
-        for i, (q, m) in enumerate(edges):
-            if q[0] in gone or q[1] in gone:
-                continue
-            if ed.get(q) != m:
-                while i - last > 255:
-                    dl.append(0)
-                    last += 255
-                dl.append(i - last)
-                last = i
-            else:
-                nedges.append((q, m))
-        S[2].append(len(dl))
-        S[2] += dl
-        have = set(q for q, m in nedges)
+        # edges that end, from the back: the last one takes the place
+        end = [i for i, (q, m) in enumerate(edges) if q[0] in gone or q[1] in gone or ed.get(q) != m]
+        S[1] += bytes((255, len(end) - 255) if len(end) >= 255 else (len(end),))
+        at = len(edges)
+        for i in reversed(end):
+            while at - i > 255:
+                S[1].append(0)
+                at -= 255
+            S[1].append(at - i)
+            at = i
+            z = edges.pop()
+            if i < len(edges):
+                edges[i] = z
+        # new edges by mask
+        have = set(q for q, m in edges)
         add = sorted((m, q) for q, m in ed.items() if q not in have)
         i = 0
         while i < len(add):
@@ -443,40 +456,38 @@ def encode(F, pal, code, planes, step):
             j = i
             while j < len(add) and add[j][0] == m and j - i < 15:
                 j += 1
-            S[2].append(m << 4 | (j - i))
+            S[1].append(m << 4 | (j - i))
             for _, q in add[i:j]:
-                S[2] += bytes(q)
+                S[1] += bytes(q)
             i = j
-        S[2].append(0)
-        edges = nedges + [(q, m) for m, q in add]
-        assert len(pos) <= 255 and len(edges) <= 511, (k, len(pos), len(edges))
-        # where the points go until the next key frame
-        pd = (0, 0)
-        nd = {}
-        for s in sorted(pos):
-            v = (tgt[s][0] - pos[s][0], tgt[s][1] - pos[s][1])
-            q = pd if s in gone or s not in d else d[s]
-            a, b = v[0] - q[0], v[1] - q[1]
-            if -8 <= a <= 7 and -8 <= b <= 7 and (a, b) != (-8, -8):
-                S[3].append((a & 15) << 4 | b & 15)
-                st[0] += 1
-            else:
-                S[3] += bytes((0x88, v[0] & 255, v[1] & 255))
-                assert -128 <= v[0] <= 127 and -128 <= v[1] <= 127, v
-                st[1] += 1
-            nd[s] = pd = v
-        d = nd
+        S[1].append(0)
+        edges += [(q, m) for m, q in add]
+        # new points
+        n = max(pos, default=-1) + 1
+        assert n <= 255 and len(edges) <= 511, (k, n, len(edges))
+        new = sorted((s for s in pos if s in gone or s not in d), key=lambda s: (pos[s][0] > 255, s))
+        hi = sum(pos[s][0] > 255 for s in new)
+        S[2] += bytes((n, len(new) - hi, hi))
+        v = {s: (tgt[s][0] - pos[s][0], tgt[s][1] - pos[s][1]) for s in pos}
+        q = (0, 0)
+        for s in new:
+            S[2] += bytes((s, pos[s][0] & 255, pos[s][1])) + way(v[s], q)
+            q = v[s]
+        # the way to the next key frame; gaps count as well
+        for s in range(n):
+            S[3] += bytes((0,)) if s not in pos or s in new else way(v[s], d[s])
+        d = v
     return S, st
 
 
-def convert(frames, rgb, planes, w, h, area, thin, near, limit=250, budget=42000, pool=map, log=None):
+def convert(frames, rgb, planes, w, h, area, thin, near, limit=250, budget=42000, vivid=0.0, pool=map, log=None):
     """frames: [polygons] of planarmap.load, one per key frame -> (F, colours
     per key frame, codes, streams)"""
     import planarmap
     ar = [area] * len(frames)
     maps = list(pool(planarmap.planar, [(q, w, h, a, thin) for q, a in zip(frames, ar)]))
     while True:
-        C = Colours(maps, rgb, (1 << planes) - 1, near)
+        C = Colours(maps, rgb, (1 << planes) - 1, near, vivid=vivid)
         E = [slot_edges(m, a) for m, a in zip(maps, C.assign)]
         code = choose_codes(E, (1 << planes) - 1, planes)
         T = track([({k: code[a] ^ code[b] for k, (a, b) in ed.items()}, m[2]) for ed, m in zip(E, maps)])
@@ -528,7 +539,7 @@ def build(name, tag, out, first, num, den, step, planes, fields, budget=42000, l
         pickle.dump(r, open(cache, 'wb'))
     F, pal, code, S = pickle.load(open(cache, 'rb'))
     H = gfxconv.Header(tag + '_anim.h')
-    for n, d in zip(('pal', 'pts', 'edges', 'moves'), S):
+    for n, d in zip(('pal', 'edges', 'pts', 'moves'), S):
         H.array('%s_%s' % (tag, n), bytes(d))
     H.define('%s_KEYS' % tag.upper(), len(F))
     H.define('%s_FIELDS' % tag.upper(), fields)

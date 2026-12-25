@@ -21,6 +21,14 @@ void va_init(const struct va_anim *a);
 /* Prepares and draws the next picture; it shows up by itself.  Returns 0 at
  * the end of the animation. */
 int va_frame(void);
+/* Pictures the part draws itself, after the animation or in place of it:
+ * va_next gives the field (since the start) the next one is for, at 50 per
+ * second; va_picture waits for an empty buffer and returns its number, the
+ * area (first word, words, first row, rows) is what will be drawn in;
+ * va_ready hands it over. */
+u32 va_next(void);
+int va_picture(int x, int w, int y, int h);
+void va_ready(void);
 /* Waits until the last picture is on the screen, ends the player. */
 void va_end(void);
 
