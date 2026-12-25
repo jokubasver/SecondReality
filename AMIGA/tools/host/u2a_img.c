@@ -1,4 +1,7 @@
-#include "kernel_blit.h"
+/* pictures of single frames: img from to every -> f<frame>.raw (5 planes) */
+#define NO_HOOK
+#include <stdlib.h>
+#include "kernel.h"
 #include "visu3d.c"
 #include "u2a_scene.h"
 static u8 pl[5][6000 + 80], scratch[6080 + 80], scratch2[6080 + 80];

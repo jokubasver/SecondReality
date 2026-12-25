@@ -2,11 +2,11 @@
 #include "visu3d.c"
 #include "u2a_scene.h"
 static FILE *fo;
-void host_fill(int n, const s16 *xs, const s16 *ys, int color)
+void host_fill(int n, const s16 *pt, int color)
 {
     int i;
     fprintf(fo, "%d", color);
-    for (i = 0; i < n; i++) fprintf(fo, " %d %d", xs[i], ys[i]);
+    for (i = 0; i < n; i++) fprintf(fo, " %d %d", pt[i * 2], pt[i * 2 + 1]);
     fprintf(fo, "\n");
 }
 int main(void)

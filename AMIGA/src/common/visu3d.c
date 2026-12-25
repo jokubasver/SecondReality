@@ -13,17 +13,12 @@
 #include "visu3d.h"
 
 #define SHIFT 3
-/* small polygons by CPU spans (off: the queued blitter is cheaper) */
-#ifndef V3_BQ
-#define V3_BQ 0
-#endif
-#ifndef V3_CPU_FILL
-#define V3_CPU_FILL 1
-#endif
 #define ZMIN (512 >> SHIFT)
 #define BPR 40
 
 int v3_polys_drawn;
+u16 v3_rec[64];                 /* 65536 / n */
+u32 v3_ed[256];                 /* row buffer of v3_small */
 #ifdef V3PROF
 /* profiling: raster lines spent waiting for the blitter / in v3_draw */
 u32 v3_prof_wait, v3_prof_total;
@@ -69,6 +64,11 @@ static const s16 light[3] = { 12118, 10603, 3030 };
 /* ------------------------------------------------------------ animation */
 void v3_init(struct v3scene *s)
 {
+    int i;
+    v3_rec[1] = 0;              /* one row: no step needed */
+    v3_rec[2] = 32767;          /* (signed) */
+    for (i = 3; i < 64; i++)
+        v3_rec[i] = (65536 + i / 2) / i;
     s->si = 0;
     s->sp = s->streams[0];
     s->wrapped = 0;
@@ -178,10 +178,29 @@ struct mat { s16 m[9]; s32 x, y, z; };
 static s32 mulx, muly;
 static struct mat W;            /* current object world matrix */
 struct vout { s32 x, y, z; s16 sx, sy; };
-struct xf { s16 m[9]; s16 pad; s32 tx, ty, tz, mulx, muly, addx, addy, zmin; };
-void v3_xform_idx(const s16 *v, const u16 *idx, int n, const struct xf *xf, struct vout *out);
-void v3_edge(u8 *row, s32 x, s32 step, int count);
-void v3_edge_clip(u8 *row, s32 x, s32 step, int count);
+struct xf { s16 m[9]; s16 addx, addy, pad; s32 tx, ty, tz; };
+#define NEAR 0x7fff             /* sx of vertices in front of the near plane */
+/* v3xform.S */
+void v3_prods(const s16 *c, const u16 *nc, const struct xf *xf, s32 *tab);
+void v3_xform(const u16 *vi, const u16 *idx, int n, const struct xf *xf, struct vout *out, const s32 *tab);
+/* v3poly.S; polygons as x, y pairs, the last point also in front */
+struct v3small { const s16 *pt; s16 n, y0, y1, x, xlast, color; u8 *const *planes; u32 off; };
+struct v3cull {
+    const u16 *list, *pd;
+    const s16 *n, *v;
+    const u16 **vis;
+    u16 *stamps, *vlist;
+    u16 stamp;
+    s16 cx, cy, cz;
+};
+struct v3box { s16 xmin, xmax, ymin, ymax; };
+int v3_prep(const u16 *pd, const struct vout *vo, s16 *pt, struct v3box *box);
+void v3_edges(const s16 *pt, int n, int y0, int y1, u8 *sc);
+void v3_small(const struct v3small *a);
+void v3_blits(u8 *src, u8 *last, u8 *const *planes, u32 off, int mod, int size, int color);
+int v3_cull(struct v3cull *a);
+void v3_sync(void);
+static s32 prods[V3_MAXC * 3];
 static struct vout vo[V3_MAXV];
 static s16 lx, ly, lz;          /* light in object space */
 
@@ -232,9 +251,9 @@ static s32 unscale(s32 v, s16 a, s16 b, s16 c)
     s32 hi, lim;
     if ((ss >> 14) == 0)
         return v;
-    r = (1ul << 28) / (ss >> 14);           /* 1.0 = 16384 */
-    if (r > 16300 && r < 16468)
+    if ((ss >> 14) - 16300 < 168)
         return v;                           /* unit length: as it is */
+    r = (1ul << 28) / (ss >> 14);           /* 1.0 = 16384 */
     hi = v >> 14;
     lim = 0x3fffffff / (s32)r;
     if (hi > lim) return 0x3fffffff;
@@ -258,11 +277,8 @@ static void setup_object(void)
     xf.tx = W.x * mulx;
     xf.ty = W.y * muly;
     xf.tz = W.z;
-    xf.mulx = mulx;
-    xf.muly = muly;
     xf.addx = S->addx;
     xf.addy = S->addy;
-    xf.zmin = ZMIN;
     lx = (mul16(W.m[0], light[0]) + mul16(W.m[3], light[1]) + mul16(W.m[6], light[2])) >> 14;
     ly = (mul16(W.m[1], light[0]) + mul16(W.m[4], light[1]) + mul16(W.m[7], light[2])) >> 14;
     lz = (mul16(W.m[2], light[0]) + mul16(W.m[5], light[1]) + mul16(W.m[8], light[2])) >> 14;
@@ -284,300 +300,63 @@ static void setup_object(void)
 
 /* ------------------------------------------------------------ filling */
 
-/* Small polygons: CPU span fill straight into the bitplanes (convex
- * polygons: one span per row from the min/max edge x). */
-static s16 spl[256], spr[256];
-
-void v3_span_edge(s16 *spl, s16 *spr, s32 x, s32 step, int count);
-void v3_spans(u8 *row, s32 stride, const s16 *spl, const s16 *spr, int count, int color);
-
-static void fill_cpu(struct v3screen *scr, int n, const s16 *xs, const s16 *ys, int color,
-                     int y0, int y1)
-{
-    int i, y;
-    for (y = y0; y < y1; y++) {
-        spl[y] = 32767;
-        spr[y] = -32768;
-    }
-    for (i = 0; i < n; i++) {
-        int xa = xs[i], ya = ys[i], xb, yb, j = i + 1 == n ? 0 : i + 1;
-        int ye, dy, q, r;
-        u16 fr;
-        s32 X, st;
-        xb = xs[j];
-        yb = ys[j];
-        if (ya > yb) {
-            int t = xa; xa = xb; xb = t;
-            t = ya; ya = yb; yb = t;
-        }
-        dy = yb - ya;
-        if (dy == 0) {
-            if (ya >= y0 && ya < y1) {
-                if (xa > xb) { int t = xa; xa = xb; xb = t; }
-                if (xa < spl[ya]) spl[ya] = xa;
-                if (xb > spr[ya]) spr[ya] = xb;
-            }
-            continue;
-        }
-        {
-            s32 qr, num = xb - xa;
-#ifdef __m68k__
-            __asm__("divs.w %2,%0" : "=d"(qr) : "0"(num), "d"((s16)dy) : "cc");
-            q = (s16)qr;
-            r = (s16)(qr >> 16);
-#else
-            q = num / dy;
-            r = num % dy;
-            (void)qr;
-#endif
-        }
-        if (r < 0) { q--; r += dy; }
-#ifdef __m68k__
-        __asm__("divu.w %2,%0" : "=d"(fr) : "0"((u32)r << 16), "d"((u16)dy) : "cc");
-#else
-        fr = ((u32)r << 16) / dy;
-#endif
-        st = (s32)((u32)q << 16) + fr;
-        X = ((s32)xa << 16) + 0x8000;
-        y = ya;
-        ye = yb + 1;            /* inclusive: spans include both edge rows */
-        if (ye > y1) ye = y1;
-        if (y < y0) {
-            int k = y0 - y;
-            X += (s32)((u32)muls16(q, k) << 16) + mulu16(fr, k);
-            y = y0;
-        }
-        if (ye > y)
-            v3_span_edge(spl + y, spr + y, X, st, ye - y);
-    }
-    v3_spans(scr->planes[0] + muls16(y0, BPR), scr->planes[1] - scr->planes[0],
-             spl + y0, spr + y0, y1 - y0, color);
-}
-
-/* Blitter queue: the fill, stamp and clear blits of a polygon are queued
- * and started from the blitter interrupt, so the CPU goes on with the
- * next polygons meanwhile. */
-#define QN 64
-struct bq { u16 con0, con1; u8 *a, *c, *d; s16 amod, cmod, dmod; u16 size; };
-static struct bq bq[QN];
-static volatile u16 bq_head, bq_tail;
-static volatile u32 bq_fin;             /* blits finished */
-static volatile u8 bq_busy;
-static u32 bq_num;                      /* blits queued */
-static u32 clr_seq[2];                  /* the clear blit of each scratch */
 static int sc_idx;
-
-static inline void bq_start(const struct bq *e)
-{
-    BLTCON0 = e->con0;
-    BLTCON1 = e->con1;
-    BLTAPT = (u32)e->a;
-    BLTCPT = (u32)e->c;
-    BLTDPT = (u32)e->d;
-    BLTAMOD = e->amod;
-    BLTCMOD = e->cmod;
-    BLTDMOD = e->dmod;
-    BLTSIZE = e->size;
-}
-
-static void bq_irq(void)
-{
-    u16 t = bq_tail;
-    bq_fin++;
-    if (t != bq_head) {
-        bq_start(&bq[t]);
-        bq_tail = (t + 1) & (QN - 1);
-    } else
-        bq_busy = 0;
-}
-
-/* queue a blit, returns its number */
-static u32 bq_add(u16 con0, u16 con1, u8 *a, u8 *c, u8 *d, s16 mod, u16 size)
-{
-    u16 h = bq_head;
-    struct bq *e = &bq[h];
-    while (((h + 1) & (QN - 1)) == bq_tail)
-        ;
-    e->con0 = con0;
-    e->con1 = con1;
-    e->a = a;
-    e->c = c;
-    e->d = d;
-    e->amod = e->cmod = e->dmod = mod;
-    e->size = size;
-#if !V3_BQ
-    k_wait_blitter();
-#ifndef V3_NOBLIT
-    bq_start(e);
+/* polygons up to 32 pixels wide and this many rows high are cheaper with
+ * the CPU than with 7 blits */
+#ifndef V3_SMALL
+#define V3_SMALL 8
 #endif
-    bq_fin = bq_num;            /* all before this one have finished */
-#elif defined(__m68k__)
-    INTENA = INTF_BLIT;
-    if (!bq_busy) {
-        bq_busy = 1;
-        bq_start(e);
-    } else
-        bq_head = (h + 1) & (QN - 1);
-    INTENA = INTF_SETCLR | INTF_BLIT;
-#else
-    bq_start(e);
-    bq_fin++;
-#endif
-    return ++bq_num;
-}
 
-static void bq_wait(u32 n)
+static void v3_fill(struct v3screen *scr, int n, const s16 *pt, const struct v3box *box, int color)
 {
-#if !V3_BQ
-    if (n > bq_fin) {
-        k_wait_blitter();
-        bq_fin = bq_num;
-    }
-#endif
-    PB(6);
-    while (bq_fin < n)
-        ;
-    PE(6);
-}
-
-static void bq_begin(void)
-{
-    k_wait_blitter();
-    BLTAFWM = 0xffff;
-    BLTALWM = 0xffff;
-    bq_head = bq_tail = 0;
-    bq_fin = bq_num = 0;
-    bq_busy = 0;
-    clr_seq[0] = clr_seq[1] = 0;
-#if V3_BQ && defined(__m68k__)
-    k_blit_hook = bq_irq;
-    INTREQ = INTF_BLIT;
-    INTREQ = INTF_BLIT;
-    INTENA = INTF_SETCLR | INTF_BLIT;
-#endif
-}
-
-static void bq_end(void)
-{
-    bq_wait(bq_num);
-#if V3_BQ && defined(__m68k__)
-    INTENA = INTF_BLIT;
-    k_blit_hook = NULL;
-#endif
-    k_wait_blitter();
-}
-
-void v3_fill(struct v3screen *scr, int n, const s16 *xs, const s16 *ys, int color)
-{
-#ifdef V3_HOOK_FILL
-    V3_HOOK_FILL(n, xs, ys, color);       /* host test harness */
-#endif
-    int i, ymin = 32767, ymax = -32768, xmin = 32767, xmax = -32768;
-    int y0, y1, wx0, wx1, w, p;
+    int xmin = box->xmin, xmax = box->xmax, ymin = box->ymin, ymax = box->ymax;
+    int y0, y1, wx0, wx1, w;
     u8 *sc;
-    for (i = 0; i < n; i++) {
-        if (ys[i] < ymin) ymin = ys[i];
-        if (ys[i] > ymax) ymax = ys[i];
-        if (xs[i] < xmin) xmin = xs[i];
-        if (xs[i] > xmax) xmax = xs[i];
-    }
+#ifdef V3_HOOK_FILL
+    V3_HOOK_FILL(n, pt, color);           /* host test harness */
+#endif
     y0 = ymin < scr->clipy0 ? scr->clipy0 : ymin;
     y1 = ymax > scr->clipy1 ? scr->clipy1 : ymax;
     if (y0 >= y1 || xmax < 0 || xmin > 319)
         return;
     if (xmin < 0) xmin = 0;
     if (xmax > 319) xmax = 319;
-    if (V3_CPU_FILL && (y1 - y0) * ((xmax >> 4) - (xmin >> 4) + 1) <= 16) {
-        /* small: CPU spans (the blitter may still be clearing the scratch
-         * plane of the previous polygon, which does not matter here, but
-         * it may also still be stamping into the bitplanes) */
-        bq_wait(bq_num);
+    wx0 = xmin >> 4;
+    wx1 = xmax >> 4;
+    w = wx1 - wx0 + 1;
+    v3_polys_drawn++;
+    if (w <= 2 && y1 - y0 <= V3_SMALL) {
+        struct v3small a;
+        a.pt = pt;
+        a.n = n;
+        a.y0 = y0;
+        a.y1 = y1;
+        a.x = wx0 << 4;
+        a.xlast = xmax - a.x;
+        a.color = color + (w == 2 ? 32 : 0);
+        a.planes = scr->planes;
+        a.off = muls16(y0, BPR) + wx0 * 2;
+        v3_sync();              /* previous polygon */
         PB(7);
-#ifndef V3_NOSMALL
-        fill_cpu(scr, n, xs, ys, color, y0, y1 + 1 > scr->clipy1 ? scr->clipy1 : y1 + 1);
-#endif
+        v3_small(&a);
         PE(7);
-        v3_polys_drawn++;
         return;
     }
     /* polygons alternate between two scratch planes: the edges are marked
      * while the blitter still fills and stamps the previous polygon (the
-     * plane used now was cleared by the blits waited for before those) */
+     * plane used now was cleared by the blits before those) */
     sc_idx ^= 1;
     sc = sc_idx ? scr->scratch2 : scr->scratch;
-    bq_wait(clr_seq[sc_idx]);
     PB(5);
-    /* mark edges: one toggled pixel per row, rows [ytop, ybottom) */
-    for (i = 0; i < n; i++) {
-        int xa = xs[i], ya = ys[i], xb, yb, j = i + 1 == n ? 0 : i + 1;
-        int y, ye, dy, q, r;
-        xb = xs[j];
-        yb = ys[j];
-        if (ya == yb)
-            continue;
-        if (ya > yb) {
-            int t = xa; xa = xb; xb = t;
-            t = ya; ya = yb; yb = t;
-        }
-        dy = yb - ya;
-        {
-            /* x steps by q + r/dy per row (one divs.w) */
-            s32 qr;
-            s32 num = xb - xa;
-#ifdef __m68k__
-            __asm__("divs.w %2,%0" : "=d"(qr) : "0"(num), "d"((s16)dy) : "cc");
-            q = (s16)qr;
-            r = (s16)(qr >> 16);
-#else
-            q = num / dy;
-            r = num % dy;
-            (void)qr;
-#endif
-        }
-        if (r < 0) { q--; r += dy; }
-        y = ya;
-        ye = yb;
-        if (ye > y1) ye = y1;
-        {
-            /* 16.16 fixed point in asm (x up to +-16000: fits, the step
-             * may wrap around, which the sums survive) */
-            u16 fr;
-            s32 st, X = ((s32)xa << 16) + 0x8000;
-#ifdef __m68k__
-            __asm__("divu.w %2,%0" : "=d"(fr) : "0"((u32)r << 16), "d"((u16)dy) : "cc");
-#else
-            fr = ((u32)r << 16) / dy;
-#endif
-            st = (s32)((u32)q << 16) + fr;
-            if (y < y0) {
-                int k = y0 - y;
-                X += (s32)((u32)muls16(q, k) << 16) + mulu16(fr, k);
-                y = y0;
-            }
-            if ((u16)xa < 320 && (u16)xb < 320)
-                v3_edge(sc + muls16(y, BPR), X, st, ye - y);
-            else
-                v3_edge_clip(sc + muls16(y, BPR), X, st, ye - y);
-        }
-    }
+    v3_edges(pt, n, y0, y1, sc);
     PE(5);
-    wx0 = xmin >> 4;
-    wx1 = xmax >> 4;
-    w = wx1 - wx0 + 1;
-    /* blitter fill (descending), stamp into the bitplanes, clear */
     {
-        u32 off = y0 * BPR + wx0 * 2;
-        u16 size = ((y1 - y0) << 6) | w;
-        s16 mod = BPR - 2 * w;
-        u8 *last = sc + (y1 - 1) * BPR + wx1 * 2;
-        bq_add(0x09f0, 0x000a, last, 0, last, mod, size);      /* IFE | DESC */
-        for (p = 0; p < 5; p++) {
-            u8 *d = scr->planes[p] + off;
-            bq_add(0x0b00 | ((color >> p) & 1 ? 0xfa : 0x0a), 0, sc + off, d, d, mod, size);
-        }
-        clr_seq[sc_idx] = bq_add(0x0100, 0, 0, 0, sc + off, mod, size);
+        u32 off = muls16(y0, BPR) + wx0 * 2;
+        PB(6);
+        v3_blits(sc + off, sc + muls16(y1 - 1, BPR) + wx1 * 2, scr->planes, off, BPR - 2 * w,
+                 ((y1 - y0) << 6) | w, color);
+        PE(6);
     }
-    v3_polys_drawn++;
 }
 
 /* ------------------------------------------------------------ polygons */
@@ -633,29 +412,23 @@ static inline s32 lerp256(s32 d, s32 t)
 
 static void draw_poly(struct v3scene *s, const struct v3obj *o, const u16 *pd)
 {
-    int sides = pd[0] & 0xff, flags = pd[0] >> 8, i, near = 0;
-    const u16 *vi = pd + 3;
-    const s16 *nn = o->n + pd[2] * 3;
-    s16 xs[MAXSIDES * 2], ys[MAXSIDES * 2];
-    int n = 0;
+    static s16 pts[2 + MAXSIDES * 4];
+    s16 *pt = pts + 2;
+    struct v3box box;
+    int flags = pd[0] >> 8, n, col;
     PB(4);
-    if (sides > MAXSIDES) sides = MAXSIDES;
-    for (i = 0; i < sides; i++)
-        if (vo[vi[i]].z < ZMIN) near = 1;
-    if (!near) {
-        for (i = 0; i < sides; i++) {
-            xs[i] = vo[vi[i]].sx;
-            ys[i] = vo[vi[i]].sy;
-        }
-        n = sides;
-    } else {
+    n = v3_prep(pd, vo, pt, &box);
+    if (box.xmax == NEAR) {
         /* clip against the near plane */
+        int sides = n, i;
+        const u16 *vi = pd + 3;
+        n = 0;
         for (i = 0; i < sides; i++) {
             const struct vout *a = &vo[vi[i]], *b = &vo[vi[i + 1 == sides ? 0 : i + 1]];
             int ina = a->z >= ZMIN, inb = b->z >= ZMIN;
             if (ina) {
-                xs[n] = a->sx;
-                ys[n] = a->sy;
+                pt[n * 2] = a->sx;
+                pt[n * 2 + 1] = a->sy;
                 n++;
             }
             if (ina != inb) {
@@ -672,8 +445,8 @@ static void draw_poly(struct v3scene *s, const struct v3obj *o, const u16 *pd)
                  * to the camera (U2E's city) would wrap around */
                 x = (x >> (9 - SHIFT)) + S->addx;
                 y = (y >> (9 - SHIFT)) + S->addy;
-                xs[n] = x > 16000 ? 16000 : x < -16000 ? -16000 : x;
-                ys[n] = y > 16000 ? 16000 : y < -16000 ? -16000 : y;
+                pt[n * 2] = x > 16000 ? 16000 : x < -16000 ? -16000 : x;
+                pt[n * 2 + 1] = y > 16000 ? 16000 : y < -16000 ? -16000 : y;
                 n++;
             }
         }
@@ -681,15 +454,28 @@ static void draw_poly(struct v3scene *s, const struct v3obj *o, const u16 *pd)
             PE(4);
             return;
         }
+        pt[-2] = pt[n * 2 - 2];
+        pt[-1] = pt[n * 2 - 1];
+        box.xmin = box.ymin = 32767;
+        box.xmax = box.ymax = -32768;
+        for (i = 0; i < n; i++) {
+            int x = pt[i * 2], y = pt[i * 2 + 1];
+            if (x < box.xmin) box.xmin = x;
+            if (x > box.xmax) box.xmax = x;
+            if (y < box.ymin) box.ymin = y;
+            if (y > box.ymax) box.ymax = y;
+        }
 #ifdef V3_DEBUG_CLIP
-        V3_DEBUG_CLIP(o, pd, n, xs, ys);
+        V3_DEBUG_CLIP(o, pd, n, pt);
 #endif
     }
-    {
-        int col = (pd[1] + shade_of((flags & 0x10) ? (flags | 0x0c) : flags, nn)) & 0xff;
+    if (box.xmax < 0 || box.xmin > 319 || box.ymin >= S->clipy1 || box.ymax <= S->clipy0) {
         PE(4);
-        v3_fill(S, n, xs, ys, s->colmap[col]);
+        return;
     }
+    col = (pd[1] + shade_of((flags & 0x10) ? (flags | 0x0c) : flags, o->n + pd[2] * 3)) & 0xff;
+    PE(4);
+    v3_fill(S, n, pt, &box, s->colmap[col]);
 }
 
 #define MAXVIS 512
@@ -700,24 +486,21 @@ static void draw_object(struct v3scene *s, const struct v3obj *o)
     int best = 0, i, nvis = 0, nv = 0;
     s32 bz = 0x7fffffff;
     const u16 *l;
+    PB(1);
     setup_object();
+    PE(1);
     if (++stamp == 0) {
         memset(vstamp, 0, sizeof(vstamp));
         stamp = 1;
     }
-    /* sort vertices of the precalculated lists (transformed first) */
-    for (i = 1; i < o->nl; i++) {
-        int v = o->lists[i][0];
-        if (vstamp[v] != stamp) {
-            vstamp[v] = stamp;
-            vlist[nv++] = v;
-        }
-    }
     PB(2);
-    v3_xform_idx(o->v, vlist, nv, &xf, vo);
+    v3_prods(o->c, o->nc, &xf, prods);
     PE(2);
+    /* the polygon order whose sort vertex is nearest */
     for (i = 1; i < o->nl; i++) {
-        s32 z = vo[o->lists[i][0]].z;
+        const u16 *vi = o->vi + o->lists[i][0] * 3;
+#define PZ(k) (*(const s32 *)((const u8 *)prods + vi[k] + 8))
+        s32 z = PZ(0) + PZ(1) + PZ(2);
         if (z < bz) {
             bz = z;
             best = i;
@@ -727,9 +510,27 @@ static void draw_object(struct v3scene *s, const struct v3obj *o)
     /* cull, then transform only the vertices of visible polygons */
     nv = 0;
     PB(3);
-    {
+    if ((s16)cx == cx && (s16)cy == cy && (s16)cz == cz && l[1] <= MAXVIS) {
+        struct v3cull c;
+        c.list = l + 1;
+        c.pd = o->pd;
+        c.n = o->n;
+        c.v = o->v;
+        c.vis = vis;
+        c.stamps = vstamp;
+        c.vlist = vlist;
+        c.stamp = stamp;
+        c.cx = cx;
+        c.cy = cy;
+        c.cz = cz;
+        nvis = v3_cull(&c);
+        nv = c.vlist - vlist;
+    } else
+        nvis = -1;
+    if (nvis < 0) {
         int cnt = l[1];
         const u16 *pp = l + 2;
+        nvis = 0;
         while (cnt--) {
             const u16 *pd = o->pd + *pp++;
             if (!facing(o, pd))
@@ -750,7 +551,7 @@ static void draw_object(struct v3scene *s, const struct v3obj *o)
     }
     PE(3);
     PB(2);
-    v3_xform_idx(o->v, vlist, nv, &xf, vo);
+    v3_xform(o->vi, vlist, nv, &xf, vo, prods);
     PE(2);
     for (i = 0; i < nvis; i++)
         draw_poly(s, o, vis[i]);
@@ -787,7 +588,7 @@ void v3_draw(struct v3scene *s, struct v3screen *scr)
 #define TV(i) ((tot[i] >> 16) & 0x3fff)
         {
             static const u8 pairs[5][2] = { { 8, 0 }, { 2, 3 }, { 5, 6 }, { 1, 4 }, { 7, 7 } };
-            int d = (k_frames / 50) % 5;
+            int d = V3PROF > 1 ? (k_frames / 50) % 5 : 0;
             k_dbg_val = (u32)(d + 1) << 28 | (u32)TV(pairs[d][0]) << 14 | TV(pairs[d][1]);
             if (d == 4) k_dbg_val = 0x50000000 | (u32)TV(7) << 14 | n;
         }
@@ -805,7 +606,9 @@ void v3_draw_(struct v3scene *s, struct v3screen *scr)
     int n = 0, a, b;
     PB(1);
     S = scr;
-    bq_begin();
+    k_wait_blitter();
+    BLTAFWM = 0xffff;
+    BLTALWM = 0xffff;
     v3_polys_drawn = 0;
     set_fov(s->fov, 160);
     for (a = 1; a < s->conum; a++) {
@@ -832,5 +635,5 @@ void v3_draw_(struct v3scene *s, struct v3screen *scr)
         W = mats[k];
         draw_object(s, &s->objs[s->inst[k]]);
     }
-    bq_end();
+    v3_sync();
 }

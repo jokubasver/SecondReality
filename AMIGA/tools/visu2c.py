@@ -92,8 +92,18 @@ def convert(base, prefix, outdir, ncolors=16, color_base=16, frame_step=4):
     for o in s.objs[1:]:
         if o not in uniq:
             uniq.append(o)
+    ncs = []
     for k, o in enumerate(uniq):
         H.array('%s_o%d_v' % (prefix, k), [c >> S for v in o.verts for c in v[:3]], 's16')
+        # distinct coordinates (x, y, z) and, for each vertex, where their
+        # products with the matrix are in the engine's table (12 bytes each)
+        vs = [[c >> S for c in v[:3]] for v in o.verts]
+        cs = [sorted(set(v[a] for v in vs)) for a in range(3)]
+        base = [0, len(cs[0]), len(cs[0]) + len(cs[1])]
+        ncs.append([len(c) for c in cs])
+        assert sum(ncs[-1]) <= 640
+        H.array('%s_o%d_c' % (prefix, k), [c for a in cs for c in a], 's16')
+        H.array('%s_o%d_vi' % (prefix, k), [12 * (base[a] + cs[a].index(v[a])) for v in vs for a in range(3)], 'u16')
         H.array('%s_o%d_n' % (prefix, k), [c for n in o.normals[:max(1, o.nnum1)] for c in n] if o.normals
                 else [0, 0, -16384], 's16')
         pd = []
@@ -119,8 +129,8 @@ def convert(base, prefix, outdir, ncolors=16, color_base=16, frame_step=4):
         H.raw('static const u16 *const %s_o%d_lists[] = { %s };\n' % (prefix, k, ', '.join(names)))
     H.raw('static const struct v3obj %s_objs[] = {\n' % prefix)
     for k, o in enumerate(uniq):
-        H.raw('    { %d, %d, %d, %s_o%d_v, %s_o%d_n, %s_o%d_pd, %s_o%d_lists },\n' % (
-            len(o.verts), len(o.lists), o.lists[0][1], prefix, k, prefix, k, prefix, k, prefix, k))
+        H.raw('    { %d, %d, %d, { %d, %d, %d }, %s_o%d_v, %s_o%d_c, %s_o%d_vi, %s_o%d_n, %s_o%d_pd, %s_o%d_lists },\n' % (
+            len(o.verts), len(o.lists), o.lists[0][1], *ncs[k], prefix, k, prefix, k, prefix, k, prefix, k, prefix, k, prefix, k))
     H.raw('};\n')
     inst = [255] + [uniq.index(o) for o in s.objs[1:]]
     H.array('%s_inst' % prefix, inst, 'u8')

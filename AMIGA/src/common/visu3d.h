@@ -7,7 +7,10 @@ struct v3obj {
     u16 nv;                 /* vertices */
     u16 nl;                 /* polygon lists (0 = unsorted, 1.. = sorted) */
     u16 center;             /* center vertex (for object distance) */
+    u16 nc[3];              /* different x, y, z coordinates */
     const s16 *v;           /* vertices x,y,z (scaled by 1/8) */
+    const s16 *c;           /* the different coordinates */
+    const u16 *vi;          /* offsets of a vertex' three in the product table */
     const s16 *n;           /* face normals x,y,z (unit 16384) */
     const u16 *pd;          /* polygons: sides|flags<<8, color, normal, verts... */
     const u16 *const *lists;/* sortvertex, count, polygon offsets... */
@@ -15,6 +18,7 @@ struct v3obj {
 
 #define V3_MAXINST 64
 #define V3_MAXV 320
+#define V3_MAXC 640         /* different coordinates of an object */
 
 struct v3scene {
     const struct v3obj *objs;
@@ -47,7 +51,6 @@ struct v3screen {
 void v3_init(struct v3scene *s);
 void v3_step(struct v3scene *s);        /* advance one animation frame */
 void v3_draw(struct v3scene *s, struct v3screen *scr);
-void v3_fill(struct v3screen *scr, int n, const s16 *xs, const s16 *ys, int color);
 extern int v3_polys_drawn;
 
 #endif

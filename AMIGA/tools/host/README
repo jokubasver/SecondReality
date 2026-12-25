@@ -1,5 +1,6 @@
 Host test harness for the VISU engine port (src/common/visu3d.c):
-the engine is compiled natively with a stub kernel.h, a C copy of the
-v3xform.S transform and a fill hook that writes the polygons to polys.txt.
+the engine is compiled natively with a stub kernel.h and C versions of
+v3xform.S and v3poly.S (xform.c).  u2a_main.c and u2e_main.c write the
+polygons to polys.txt, u2a_img.c draws frames.
 
   gcc -O1 -I tools/host -I src/common -I build/gen tools/host/u2e_main.c tools/host/xform.c -o /tmp/vis

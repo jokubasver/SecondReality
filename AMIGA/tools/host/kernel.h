@@ -23,6 +23,8 @@ static volatile u16 dummy16; static volatile u32 dummy32;
 #define BLTSIZE dummy16
 #define DMACONR dummy16
 static inline void k_wait_blitter(void) {}
-extern void host_fill(int n, const s16 *xs, const s16 *ys, int color);
-#define V3_HOOK_FILL(n, xs, ys, c) do { host_fill(n, xs, ys, c); return; } while (0)
+#ifndef NO_HOOK
+extern void host_fill(int n, const s16 *pt, int color);
+#define V3_HOOK_FILL(n, pt, c) do { host_fill(n, pt, c); return; } while (0)
+#endif
 #endif
