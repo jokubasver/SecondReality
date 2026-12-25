@@ -6,32 +6,40 @@
  *  - picture in 16 colours, the lens tint adds plane 5 (colours 16..31)
  *  - the lens is drawn in 2x2 pixel cells: chunky gather + movep C2P into a
  *    word interleaved buffer, blitter de-interleave, then a cookie cut with
- *    the 1x1 lens mask (two blits per plane for the line doubling)
- *  - the zoomer runs in 4x4 cells (80x50) with patched displacements, the
- *    copper repeats the lines; the blitter de-interleaves from its interrupt
- *    while the CPU renders the next frame.  Both effects run at 25 fps.
+ *    the 1x1 lens mask (two blits per plane for the line doubling), 25 fps
+ *  - the zoomer has 80 x 40 cells of 4 x 5 pixels, every other row half a
+ *    cell to the right.  The CPU copies texels that are already in the form
+ *    the blitter can collect the planes from (a queue of blits run by its
+ *    interrupt), with offsets that are patched into the code: 50 fps.  From
+ *    further away it uses smaller, averaged textures.
  */
 #include "kernel.h"
+#include "../../common/blitq.h"
 #include "lens_data.h"
 
 #define BPR 48                  /* lens screen: 2 word margin on each side */
 #define PL (BPR * 200)
 #define LINE0 0x48
-#define ZLINES 4               /* zoomer: 80 x 50 cells of 4x4 pixels */
-#define ZROWS 50
-#define ZTOP (LINE0 + (200 - ZROWS * ZLINES) / 2)
+#define ZLINES 5               /* zoomer: 80 x 40 cells of 4 x 5 pixels */
+#define ZROWS 40
+#define ZTOP LINE0
 #define ZPL (40 * ZROWS)
 
 void lens_run(const u8 *src, const u16 *code, const u16 *rows, const u8 *tab, u8 *tmp, int nrows);
-void zoom_c2p(const u8 *texmid, const u16 *rowbase, const u8 *tab, u8 *tmp, int nrows);
-extern u16 zoom_code[];
+struct zoom_rows {
+    u32 u, v;
+    s32 du1, dv1, du2, dv2;
+    const u16 *tex;
+    u16 umask, vmask, shift;
+};
+void zoom_patch(u32 u, u32 v, u32 du, u32 dv, int umask, int vmask);
+void zoom_rows(const struct zoom_rows *z, u16 *to, int rows);
+void zoom_texels(const u8 *from, u16 *to, const u16 *tab, int n);
 
-static u32 ltab[3][64], ztab[64];       /* ltab: one for each zone of the lens */
+static u32 ltab[3][64];                 /* one for each zone of the lens */
 static u8 *scr[2];
 static u32 *cop[2];
 static u16 *colp[2];
-static u8 *tex;                 /* 256x256 zoomer texture, stored twice */
-static int texrow;
 static u8 *ltmp, *lplan;
 static struct { s16 lx, ly, r0, r1; } old[2];
 
@@ -47,32 +55,58 @@ static void mk_tabs(void)
                         l |= (u32)(0xc0 >> (2 * j)) << (24 - 8 * p);
                 ltab[g][j * 16 + c] = l;
             }
-    for (j = 0; j < 4; j++)
-        for (c = 0; c < 16; c++) {
-            u32 z = 0;
-            for (p = 0; p < 4; p++)
-                if (c & (1 << p)) {
-                    z |= (u32)(j == 0 ? 0xf0 : j == 1 ? 0x0f : 0) << (24 - 8 * p);
-                }
-            ztab[j * 16 + c] = z;
-        }
 }
 
-/* builds the zoomer texture a few rows per call; returns 1 when done */
+/* The zoomer's textures: level l has (256 >> l) texels per row, words, and
+ * enough rows around it to look ZSPAN rows up and down from everywhere in
+ * it.  (A row goes on in the next one, so sideways the texture repeats a row
+ * lower, where its edges do not fit anyway.)  Level 0 is only used from
+ * close, where the path does not leave rows ZTOPROW and on. */
+#define ZLEV 5
+#define ZSPAN(l) ((l) == 4 ? 84 : 65)
+static u16 *tex[ZLEV];                  /* row 0 */
+static const u8 *texmip = zmips;
+static u16 texel[32];                   /* for colours * 4, bytes */
+static int texlev, texrow;
+
+/* makes n rows of the textures; returns 1 when done */
 static int tex_step(int n)
 {
-    while (n-- > 0 && texrow < 256) {
-        int y = texrow, x;
-        int a = y * 10 / 11 - 18;
-        const u8 *s;
-        u8 *d = tex + (y << 8);
-        if (a < 0 || a > 199) a = 0;
-        s = chunky + (PAD + a) * 320 + 32;
-        for (x = 0; x < 256; x++)
-            d[x] = d[x + 65536] = s[x];
-        texrow++;
+    static u8 row[256];
+    if (!texel[2]) {
+        int c, p;
+        for (c = 1; c < 16; c++)
+            for (p = 0; p < 4; p++)
+                if (c & (1 << p)) texel[c * 2] |= 0xf000 >> (4 * p);
     }
-    return texrow >= 256;
+    while (n-- > 0 && texlev < ZLEV) {
+        int l = texlev, size = 256 >> l, y;
+        if (!tex[l])
+            tex[l] = l ? (u16 *)k_alloc_fast((size + 2 * ZSPAN(l)) * size * 2) + ZSPAN(l) * size :
+                         (u16 *)k_alloc_fast(ZTEXROWS * 512) - ZTOPROW * 256;
+        if (!l) {
+            int a;
+            y = ZTOPROW + texrow;
+            a = (y & 255) * 10 / 11 - 18;
+            if (a < 0 || a > 199) a = 0;
+            zoom_texels(chunky + (PAD + a) * 320 + 32, tex[0] + y * 256, texel, 256);
+            if (++texrow < ZTEXROWS) continue;
+        } else {
+            u8 *d = row;
+            int x;
+            for (x = 0; x < size; x += 2) {
+                *d++ = *texmip >> 4 << 2;
+                *d++ = (*texmip++ & 15) << 2;
+            }
+            for (y = texrow - size * (ZSPAN(l) / size + 1); y < size + ZSPAN(l); y += size)
+                if (y >= -ZSPAN(l))
+                    zoom_texels(row, tex[l] + y * size, texel, size);
+            if (++texrow < size) continue;
+        }
+        texrow = 0;
+        texlev++;
+    }
+    return texlev >= ZLEV;
 }
 
 static u32 *mk_cop(u32 *c, u8 *s, int npl, int plsize, int xoff, int mod, u16 **cp, int top)
@@ -256,85 +290,118 @@ static void draw_lens(int b, int x, int y)
 }
 
 /* ---- part 3: zoomer ------------------------------------------------------ */
-static u16 rowbase[ZROWS];
+static struct { u8 *planes; u32 *cop; u16 *col; } zscr[3];
+static u16 *cells[2], *half;            /* the picture in texels; one step on */
+static struct blit first[2][4], second[3][4], ready[3];
 
-void zoom_patch(u32 u, u32 v, s32 du, s32 dv);
-void zoom_rows(u32 x, u32 y, s32 dx, s32 dy, u16 *out, int n);
-
-static void zoom_setup(int x, int y, int xa, int ya)
+/* the view of one step of the path, into c */
+static void zoom_view(const s16 *p, u16 *c)
 {
-    s32 xadd = (s32)xa << 6, yadd = (s32)ya << 6;
-    /* cell k samples column 2k+1 of the original 160 */
-    zoom_patch(yadd, -xadd, yadd * 2, -xadd * 2);
-    k_flush_cache();
-    /* aspect ratio *307/256, rows are ZLINES lines instead of 2 */
-    xadd = (xadd * (307 * ZLINES / 2)) >> 8;
-    yadd = (yadd * (307 * ZLINES / 2)) >> 8;
-    zoom_rows((u32)x << 16, (u32)y << 16, xadd, yadd, rowbase, ZROWS);
+    static struct zoom_rows z;
+    s32 xa = (s32)p[2] << 6, ya = (s32)p[3] << 6;       /* per 2 pixels */
+    u32 u = (u32)p[0] << 16, v = (u32)p[1] << 16;
+    s32 ru, rv;
+    u16 ax = p[2] < 0 ? -p[2] : p[2], ay = p[3] < 0 ? -p[3] : p[3];
+    u32 size = mulu16(ax, ax) + mulu16(ay, ay);
+    int l = 0, sh;
+    /* the texture with less than 1.55 texels per cell */
+    while (l < ZLEV - 1 && size > (u32)(1.55 * 1.55 * 512 * 512)) {
+        size >>= 2;
+        l++;
+    }
+    xa >>= l;
+    ya >>= l;
+    if (l) {
+        u = (s32)u >> l;
+        v = (s32)v >> l;
+    }
+    sh = 9 - l;
+    z.tex = tex[l];
+    z.umask = (255 >> l) * 2;
+    z.vmask = l ? 255 >> l : 0xffff;
+    z.shift = sh;
+    /* cell k is at column 2 k + 1 of 160, in the odd rows at 2 k + 2; the
+     * offsets are from column 80 */
+    {
+        u32 du = ya * 2, dv = -xa * 2;
+        u32 u0 = ya - 80 * ya, v0 = 80 * xa - xa;
+#define TURN(x) ((x) << 16 | (x) >> 16)
+        u0 <<= 1; v0 <<= sh; du <<= 1; dv <<= sh;
+        zoom_patch(TURN(u0), TURN(v0), TURN(du), TURN(dv), z.umask, (u16)(-1 << sh));
+        k_flush_cache();
+    }
+    /* A row is 5 / 2 of the original's 100, which are 307 / 256 as far apart
+     * as the columns; the first one is the middle of 1 and 3.5 */
+    ru = (xa * 307) >> 8;
+    rv = (ya * 307) >> 8;
+    z.u = u + 80 * ya + ru + (ru >> 1) + (ru >> 2);
+    z.v = v - 80 * xa + rv + (rv >> 1) + (rv >> 2);
+    ru = ru * 2 + (ru >> 1);
+    rv = rv * 2 + (rv >> 1);
+    z.du1 = ru + ya;
+    z.dv1 = rv - xa;
+    z.du2 = ru - ya;
+    z.dv2 = rv + xa;
+    zoom_rows(&z, c, ZROWS);
 }
 
-static void zoom_pal(int add, int white)  /* brighten by add, fade to white 0..63 */
+/* the palette, brightened by add, faded to white (0..63) */
+static void zoom_pal(int b, int add, int white)
 {
     static int la = -1, lw = -1;
+    static u16 col[16];
+    u16 *d = zscr[b].col;
     int i, k;
-    if (add == la && white == lw) return;
-    la = add;
-    lw = white;
-    for (i = 0; i < 16; i++) {
-        int c[3];
-        for (k = 0; k < 3; k++) {
-            int v = pal[i * 3 + k] + add;
-            if (v > 63) v = 63;
-            c[k] = (v * (63 - white) + white * 63) / 63;
+    if (add != la || white != lw) {
+        const u8 *q = pal;
+        la = add;
+        lw = white;
+        white = white * 65 + 1;                 /* (4096 = 1) */
+        for (i = 0; i < 16; i++) {
+            u16 c = 0;
+            for (k = 0; k < 3; k++) {
+                u16 v = *q++ + add;
+                if (v > 63) v = 63;
+                v += mulu16(63 - v, white) >> 12;
+                c = c << 4 | v >> 2;
+            }
+            col[i] = c;
         }
-        set_col(i, c[0], c[1], c[2]);
     }
+    for (i = 0; i < 16; i++, d += 2)
+        *d = col[i];
 }
 
-/* the 8 de-interleave blits are chained from the blitter interrupt */
-static u8 *dq_tmp, *dq_dst;
-static volatile int dq_n = 8;
-
-static void dq_next(void)
+/* From two words, one after the other, the bits of mask and the others of
+ * each: d = a & mask | b >> shift & ~mask, or the other way round, from the
+ * end (which shifts to the left) */
+static void merge(struct blit *t, const u16 *from, int back, void *to, int n, int shift, u16 mask)
 {
-    int i, h;
-    if (dq_n >= 8) return;
-    i = dq_n >> 1;
-    h = dq_n & 1;
-    dq_n++;
-    BLTCON0 = 0x09f0;
-    BLTCON1 = 0;
-    BLTAFWM = 0xffff;
-    BLTALWM = 0xffff;
-    BLTAPT = (u32)(dq_tmp + i * 2 + h * (ZROWS / 2) * 160);
-    BLTDPT = (u32)(dq_dst + i * ZPL + h * (ZROWS / 2) * 40);
-    BLTAMOD = 6;
-    BLTDMOD = 0;
-    BLTSIZE = (((ZROWS / 2) * 20) << 6) | 1;
-}
-
-static void deinterleave(u8 *tmp, u8 *dst)
-{
-    k_wait_blitter();
-    dq_tmp = tmp;
-    dq_dst = dst;
-    k_set_ipl(3);
-    dq_n = 0;
-    dq_next();
-    k_set_ipl(0);
-}
-
-static void dq_wait(void)
-{
-    while (dq_n < 8) ;
-    k_wait_blitter();
+    u32 a = (u32)from, b = a + 2, d = (u32)to;
+    t->after = -32768;
+    t->con0 = 0x0df8;
+    t->con1 = shift << 12;
+    if (back) {
+        t->con1 |= 2;
+        mask = ~mask;
+        b = a + n * 4 - 4;
+        a = b + 2;
+        d += n * 2 - 2;
+    }
+    t->mask = mask;
+    t->c = ~mask;
+    t->a = a;
+    t->b = b;
+    t->d = d;
+    t->amod = t->bmod = 2;
+    t->dmod = 0;
+    t->size = (n & 1023) << 6 | 1;
 }
 
 static void part3(void)
 {
-    u8 *zs[2], *tmp[2];
     u32 *c;
-    int b = 0, i, r, frame, started = 0;
+    int b, i, r, n, frame;
     u32 t0;
     k_set_copper(k_empty_copper);
     k_waitvbl();
@@ -342,52 +409,69 @@ static void part3(void)
     k_free(scr[0]);
     k_free(scr[1]);
     while (!tex_step(64)) ;
-    for (i = 0; i < 2; i++) {
-        zs[i] = k_alloc(ZPL * 4);
-        tmp[i] = k_alloc(ZROWS * 160);
-        cop[i] = k_alloc((60 + ZROWS * ZLINES * 3) * 4);
-        c = mk_cop(cop[i], zs[i], 4, ZPL, 0, 0, &colp[i], ZTOP);
-        for (r = 0; r < ZROWS * ZLINES; r++) {
-            int l = ZTOP + r, m = (r % ZLINES) == ZLINES - 1 ? 0 : -40;
-            if (l == 256) *c++ = CWAIT_PAL;
+    half = k_alloc(160 * ZROWS);
+    for (i = 0; i < 2; i++)
+        cells[i] = k_alloc(160 * ZROWS);
+#define PART (80 * ZROWS / 4)           /* words per blit */
+    for (i = 0; i < 2; i++)
+        for (r = 0; r < 4; r++)         /* planes 0 and 2, 1 and 3; upper and lower half */
+            merge(&first[i][r], cells[i] + (r & 1) * 2 * PART, r >> 1, half + r * PART, PART, 4, 0xf0f0);
+    for (i = 0; i < 3; i++) {
+        zscr[i].planes = k_alloc(ZPL * 4);
+        for (r = 0; r < 4; r++)
+            merge(&second[i][r], half + (r & 1) * 2 * PART, r >> 1, zscr[i].planes + r * ZPL, PART, 8, 0xff00);
+        c = zscr[i].cop = k_alloc((60 + ZROWS * 8) * 4);
+        ready[i].cop = c;
+        ready[i].after = -32768;
+        c = mk_cop(c, zscr[i].planes, 4, ZPL, 0, -40, &zscr[i].col, ZTOP);
+        zscr[i].cop[0] = CMOVE(R_DIWSTRT, 0x2c83);      /* hides the ragged left edge */
+        zscr[i].col++;
+        for (r = 0; r < ZROWS; r++) {
+            int l = ZTOP + r * ZLINES;
+            if (r) {
+                *c++ = CWAIT(l & 0xff, 0x07);
+                *c++ = CMOVE(R_BPLCON1, r & 1 ? 0x22 : 0);
+                *c++ = CMOVE(R_BPL1MOD, -40);
+                *c++ = CMOVE(R_BPL2MOD, -40);
+            }
+            l += ZLINES - 1;
+            if (l >= 256 && l < 256 + ZLINES) *c++ = CWAIT_PAL;
             *c++ = CWAIT(l & 0xff, 0x07);
-            *c++ = CMOVE(R_BPL1MOD, m);
-            *c++ = CMOVE(R_BPL2MOD, m);
+            *c++ = CMOVE(R_BPL1MOD, 0);
+            *c++ = CMOVE(R_BPL2MOD, 0);
         }
         *c++ = CWAIT((ZTOP + ZROWS * ZLINES) & 0xff, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CEND;
     }
-    zoom_pal(75, 0);
-    k_blit_hook = dq_next;
-    INTENA = INTF_SETCLR | INTF_BLIT;
+    bq_start();
     t0 = k_frames;
-    /* pipelined: the blitter de-interleaves frame n while the CPU renders
-     * frame n+1 into the other buffer */
-    for (;;) {
+    for (n = b = 0;; n++, b = b == 2 ? 0 : b + 1) {
+        /* until the picture before the last one is on the screen */
+        while (bq_shown < n - 2)
+            ;
         frame = (k_frames - t0) * 7 / 5;
         if (frame >= PATH2N || k_exit() || k_mus_plus() > -4) break;
-        zoom_setup(path2[frame * 4], path2[frame * 4 + 1], path2[frame * 4 + 2], path2[frame * 4 + 3]);
-        zoom_c2p(tex + 32768, rowbase, (u8 *)ztab + 128, tmp[b], ZROWS);
-        dq_wait();
-        if (started) {
-            k_set_copper(cop[b ^ 1]);
-            k_waitvbl();
-        }
+        zoom_view(path2 + frame * 4, cells[n & 1]);
         if (frame < 16)
-            zoom_pal((15 - frame) * 5, 0);
+            zoom_pal(b, (15 - frame) * 5, 0);
         else if (frame > PATH2N - 128) {
             int a = (frame - (PATH2N - 128)) / 2;
-            zoom_pal(0, a > 63 ? 63 : a);
+            zoom_pal(b, 0, a > 63 ? 63 : a);
         } else
-            zoom_pal(0, 0);
-        deinterleave(tmp[b], zs[b]);
-        started = 1;
-        b ^= 1;
+            zoom_pal(b, 0, 0);
+        for (i = 0; i < 4; i++)
+            bq_put(&first[n & 1][i]);
+        for (i = 0; i < 4; i++)
+            bq_put(&second[b][i]);
+        ready[b].n = n;
+        bq_put(&ready[b]);
+        bq_go();
     }
-    dq_wait();
-    for (i = 0; i < 16; i++)
-        set_col(i, 63, 63, 63);
+    bq_stop();
+    for (i = 0; i < 3; i++)
+        for (r = 0; r < 16; r++)
+            zscr[i].col[r * 2] = 0xfff;
     k_waitvbl();
 }
 
@@ -399,7 +483,6 @@ void part_main(void)
     mk_tabs();
     /* MNTSCRL has faded out: release its memory before allocating */
     k_set_copper(k_empty_copper);
-    tex = k_alloc_fast(131072);
     for (i = 0; i < 2; i++) {
         scr[i] = k_alloc(PL * 5);
         cop[i] = k_alloc(64 * 4);

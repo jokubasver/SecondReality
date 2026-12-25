@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """LENS/ZOOM: picture (16 colours + 16 for the lens), 2x2 lens cell map and paths."""
-import sys, os, struct
+import sys, os, struct, math
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../tools'))
 import gfxconv, omf, quant
@@ -57,6 +57,21 @@ H.array('pic', b''.join(gfxconv.planes(idx, 4, width=320)), chip=True)
 ch = bytes(PAD * 320) + bytes(v * 4 for r in zidx for v in r) + bytes(PAD * 320)
 H.array('chunky', ch)
 ex0 = seg('EX0')
+
+# The zoomer's texture: 256 x 256 pixels cut from the picture (the part makes
+# it from the chunky picture), and for looking at it from further away its
+# averages of 2 x 2, 4 x 4 ... 16 x 16 pixels
+ZLEV = 5
+trow = [min(max(y * 10 // 11 - 18, 0), 200) for y in range(256)]
+trow = [0 if a > 199 else a for a in trow]
+trgb = rgb[trow][:, 32:288]
+mips = []
+for l in range(1, ZLEV):
+    n = 256 >> l
+    a = trgb.reshape(n, 1 << l, n, 1 << l, 3).mean((1, 3))
+    m = quant.dither(a, q, 0.35, near=2).reshape(-1).tolist()
+    mips += [m[i] << 4 | m[i + 1] for i in range(0, n * n, 2)]
+H.array('zmips', mips)
 
 # ---- lens: simulate the original row tables -> per pixel (source, group)
 LW, LH = struct.unpack_from('<hh', ex0, 0)
@@ -157,4 +172,16 @@ H.array('path1', p1, 's16')
 H.array('path2', p2, 's16')
 H.define('PATH1N', a // 2)
 H.define('PATH2N', p2n // 4)
+# rows of the texture seen from close (texels closer than 1.55 per cell; see
+# zoom_view), without wrapping around
+ZROWS = 40
+rows_seen = []
+for i in range(p2n // 4):
+    x, y, xa, ya = p2[i * 4:i * 4 + 4]
+    if math.hypot(xa, ya) < 1.55 * 512:
+        for r in (0, ZROWS):
+            for c in (0, 162):
+                rows_seen.append(y + ((r * 2.5 + 1.75) * 307 / 256 * ya - c * xa) / 1024)
+H.define('ZTOPROW', math.floor(min(rows_seen)) - 2)
+H.define('ZTEXROWS', math.ceil(max(rows_seen)) + 3 - math.floor(min(rows_seen)) + 2)
 H.write(out)
