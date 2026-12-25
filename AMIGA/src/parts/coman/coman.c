@@ -2,69 +2,91 @@
  * 3DSINFLD - flight over a landscape of sine waves (COMAN/MAIN.C, the
  * generated ray marcher THELOOP.INC from DOLOOP.C).
  *
- * Amiga version: a copper chunky screen of 40 x 70 cells (8x2 pixels) in
- * 12 bit colour; each column is ray marched through the two wave height
- * tables in 58 steps (192 in the original, its far half doubled).  The
- * second line of a cell is 4 pixels to the side and rounds the colour the
- * other way, which hides the cells.  Double buffered.
+ * Amiga version: a copper chunky screen of 40 columns, cells of 8x2 pixels
+ * in 12 bit colour; each column is ray marched through the two wave height
+ * tables.  The steps grow with the distance (2, 4, 6; the original's 1 and
+ * 2).  The second line of a cell is 4 pixels to the side and rounds the
+ * colour the other way, which hides the cells.
+ * Every second column is drawn in each frame, in the list on the screen: the
+ * flight moves 50 times a second, neighbouring columns are 1/50 s apart.
  */
 #include "kernel.h"
 #include "coman_data.h"
 
 #define LINE0 0x48
-#define LSLOT 172
-#define NSLOT 360               /* 200 lines + room below for the rise */
-#define TOP0 52                 /* landscape top line (vbuf row 60) */
+#define LSLOT 172               /* bytes per line in the copper list */
+#define NL (2 * ROWS)           /* lines the landscape can reach */
+#define TOP0 (190 - NL)         /* where they are (vbuf row 60) */
+#define COLS 40
 
-void vox_col(int x, int y, int xs, int ys, u16 *cell, u16 *top,
-             const s16 *w1mid, const s16 *w2mid, const u32 *cols, s32 dir, s32 height);
+struct view {
+    s32 xa, ya, dxa, dya;
+    s16 x, y;
+    const s16 *w1mid, *w2mid;
+    const u16 *cols;
+};
+struct col { u16 *bottom, *end; s16 first; };
+void vox(struct view *v, struct col *c, int n);
 
-#define DIR (-(200 - 70) * 2560L)
+static u8 *lines;
 
-static u32 coltab[128];         /* colours for the two lines of a cell */
+/* the landscape's lines from screen line top on (0..199 are shown) */
+static void place(int top)
+{
+    static int old;
+    int i, y, d = top - old;
+    u8 *p = lines;
+    for (i = 0; i < NL; i++, p += LSLOT)
+        *p += d;                        /* the line it waits for */
+    /* after line 255 the copper must wait for its end, after 199 is the end */
+    for (i = 0; i < 2; i++) {
+        y = 255 - LINE0 - old;
+        if (y >= 0 && y < NL) *(u32 *)(lines + y * LSLOT + LSLOT - 4) = i ? CWAIT_PAL : CMOVE(0x1fe, 0);
+        y = 199 - old;
+        if (y >= 0 && y < NL) *(u32 *)(lines + y * LSLOT + LSLOT - 4) = i ? CEND : CMOVE(0x1fe, 0);
+        old = top;
+    }
+}
 
 void part_main(void)
 {
-    u32 *cop[2], *c;
-    u8 *linesb[2], *lines;
-    int oldtop[2] = {-1, -1}, b, i, a, startrise = 160, frame = 0, rot = 0, rot2 = 0;
-    int xwav = 0, ywav = 0, top;
-    u32 t0, ph = 0, cam = 0;
-    int rsin = 0, rcos = 0, rsin2 = 0, rcos2 = 0;
-    for (i = 0; i < 128; i++) {
-        u32 v = 0, w = 0;
-        for (a = 0; a < 3; a++) {
-            int p = cpal[i * 3 + a], q = (p + 2) >> 2;
-            v = (v << 4) | (p >> 2);
-            w = (w << 4) | (q > 15 ? 15 : q);
-        }
-        coltab[i] = (v << 16) | w;
-    }
-    for (b = 0; b < 2; b++) {
-        cop[b] = k_alloc(8 * 4 + NSLOT * LSLOT);
-        c = cop[b];
-        *c++ = CMOVE(R_BPLCON0, 0x0200);
-        *c++ = CMOVE(R_COLOR00, 0);
-        linesb[b] = (u8 *)c;
-        for (i = 0; i < NSLOT; i++) {
-            int k;
-            /* slots from line 200 on are never executed (after CEND) */
-            *c++ = CWAIT((LINE0 + i) & 0xff, 0x3a + (i & 1) * 2);
-            for (k = 0; k < 40; k++)
-                *c++ = CMOVE(R_COLOR00, 0);
+    static struct view v;
+    static struct col col[COLS];
+    u32 *cop, *c, t0, last, ph = 0;
+    u8 *cols;
+    int i, a, half = 0, startrise = 160, shown = 160, frame = 0;
+    s32 rot = 0, rot2 = 0, xwav = 0, ywav = 0;      /* 16.16 */
+    cols = k_alloc_fast(NCOL * 64);
+    for (i = 0; i < NCOL; i++)
+        *(u32 *)(cols + i * 64) = *(const u32 *)(ccol + i * 2);
+    v.cols = (const u16 *)(cols - COL0 * 64);
+    v.w1mid = (const s16 *)((const u8 *)w1 + 32768);
+    v.w2mid = (const s16 *)((const u8 *)w2 + 32768);
+    cop = c = k_alloc(4 * 4 + NL * LSLOT);
+    *c++ = CMOVE(R_BPLCON0, 0x0200);
+    *c++ = CMOVE(R_COLOR00, 0);
+    /* (the lines are moved while it waits here) */
+    *c++ = CWAIT(LINE0 + TOP0 - 2, 0x06);
+    lines = (u8 *)c;
+    for (i = 0; i < NL; i++) {
+        *c++ = CWAIT((LINE0 + i) & 0xff, 0x3a + (i & 1) * 2);
+        for (a = 0; a < COLS + 1; a++)
             *c++ = CMOVE(R_COLOR00, 0);
-            *c++ = i == 199 ? CEND : (LINE0 + i == 255) ? CWAIT_PAL : CMOVE(0x1fe, 0);
-        }
+        *c++ = CMOVE(0x1fe, 0);
     }
-    k_set_copper(cop[0]);
-    b = 1;
+    *c++ = CEND;
+    for (a = 0; a < COLS; a++)
+        col[a].bottom = col[a].end = (u16 *)(lines + (NL - 2) * LSLOT) + 3 + 2 * a;
+    place(TOP0 + startrise);
+    k_set_copper(cop);
     k_waitvbl();
     while (!k_exit() && k_mus_plus() < 0 && !k_mus_after(93, 0))
         k_waitvbl();
-    t0 = k_frames;
+    t0 = last = k_frames;
     for (;;) {
-        u32 now = (k_frames - t0) * 7 / 5;
-        int mp = k_mus_plus();
+        u32 f = k_frames, now = (f - t0) * 7 / 5;
+        int mp = k_mus_plus(), r;
+        s32 rsin, rcos, rsin2, rcos2;
         if (k_exit() || frame >= 4444) break;
         if (mp > -8 && mp < 0) break;
         /* 70 Hz: rise at the start, sink at the end */
@@ -77,48 +99,41 @@ void part_main(void)
             if (frame < 400 && startrise > 0)
                 startrise--;
         }
-        /* camera: the original moves once per drawn frame (35 Hz) */
-        while (cam < now / 2) {
-            int r;
-            cam++;
-            rot2 += 4;
-            rot += csin[rot2 & 1023] / 15;
-            r = rot >> 3;
-            rsin = csin[r & 1023];
-            rcos = csin[(r + 256) & 1023];
-            rsin2 = csin[(r + 177) & 1023];
-            rcos2 = csin[(r + 177 + 256) & 1023];
-            xwav += (160 * rsin / 256) * 4;
-            ywav += (160 * rcos2 / 256) * 4;
+        if (startrise != shown)
+            place(TOP0 + (shown = startrise));
+        /* camera: the original moves once per drawn frame (35 Hz), here it
+         * is 0.7 of that per 50 Hz frame */
+        for (; last < f; last++) {
+            rot2 += (s32)(4 * 0.7 * 65536);
+            rot += csin[(rot2 >> 16) & 1023] * (s32)(65536 * 0.7 / 15);
+            r = rot >> 19;
+            xwav += csin[r & 1023] * (s32)(160 * 4 * 0.7 * 256);
+            ywav += csin[(r + 177 + 256) & 1023] * (s32)(160 * 4 * 0.7 * 256);
         }
-        lines = linesb[b];
-        top = TOP0 + startrise;
-        if (top > oldtop[b]) {
-            /* the landscape sinks: blank the lines it left */
-            int l, k;
-            for (l = oldtop[b] < 0 ? 0 : oldtop[b]; l < top && l < 200; l++) {
-                u16 *p = (u16 *)(lines + l * LSLOT) + 3;
-                for (k = 0; k < 40; k++, p += 2)
-                    *p = 0;
-            }
-        }
-        oldtop[b] = top;
-        for (a = 0; a < 40; a++) {
-            int x = 4 * a + 3 - 80;
-            int xa = (x * rcos + 160 * rsin) / 256;
-            int ya = (160 * rcos2 - x * rsin2) / 256;
-            u16 *bottom = (u16 *)(lines + (top + 138) * LSLOT) + 3 + 2 * a;
-            u16 *ctop = (u16 *)(lines + top * LSLOT) + 3 + 2 * a;
-            xa &= ~1;
-            ya &= ~1;
-            /* the first round of the march adds two steps */
-            vox_col(((xwav & ~1) + xa * (FIRST - 1)) ^ 0x8000, ((ywav & ~1) + ya * (FIRST - 1)) ^ 0x8000, xa * 2, ya * 2,
-                    bottom, ctop, (const s16 *)((const u8 *)w1dta + 32768),
-                    (const s16 *)((const u8 *)w2dta + 32768), coltab, DIR, DIR * FIRST);
-        }
-        k_set_copper(cop[b]);
-        k_waitvbl();
-        b ^= 1;
+        r = rot >> 19;
+        rsin = csin[r & 1023];
+        rcos = csin[(r + 256) & 1023];
+        rsin2 = csin[(r + 177) & 1023];
+        rcos2 = csin[(r + 177 + 256) & 1023];
+        v.x = (xwav >> 16) & ~1;
+        v.y = (ywav >> 16) & ~1;
+        a = 4 * half + 3 - 80;
+        v.xa = (a * rcos + 160 * rsin) * 256;
+        v.ya = (160 * rcos2 - a * rsin2) * 256;
+        v.dxa = 8 * 256 * rcos;
+        v.dya = -8 * 256 * rsin2;
+        /* the tables are addressed from their middle */
+        v.x ^= 0x8000;
+        v.y ^= 0x8000;
+        vox(&v, col + half, COLS / 2);
+        half ^= 1;
+        /* (a late half is no reason to wait for another frame) */
+        if (k_frames == f || startrise != 0)
+            k_waitvbl();
+#ifdef FPSSTAT
+        else
+            k_stat(1);
+#endif
     }
     k_set_copper(k_empty_copper);
     k_waitvbl();
