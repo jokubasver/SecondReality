@@ -90,14 +90,16 @@ def cdiv(a, b):
     return q if (a >= 0) == (b > 0) else -q
 sini = [int(math.sin(a / 1024.0 * math.pi * 4) * 127) for a in range(1524)]
 LV = 10
-def level(v):
+# rows 0-63 are for even screen rows, 64-127 for odd ones: the same texture
+# rounded a quarter level down and up, so the eye sees twice the shades
+def level(v, odd):
     if v <= 0: return 0
-    return min(LV - 1, ((v - 1) * LV) // 63)
+    return max(0, min(LV - 1, int(math.floor((v - 1) * LV / 63 + (0.25 if odd else -0.25)))))
 tex = []
 for y in range(128):
     for x in range(256):
-        v = cdiv(sini[(y * 4 + sini[x * 2]) & 511], 4) + 32 if y < 64 else 0
-        tex.append(level(v) * 4)
+        v = cdiv(sini[((y & 63) * 4 + sini[x * 2]) & 511], 4) + 32
+        tex.append(level(v, y >= 64) * 4)
 H2.array('ktex', tex)
 H2.array('kdist', [cdiv(sini[y * 8], 3) & 255 for y in range(128)])
 # representative texture value of each level

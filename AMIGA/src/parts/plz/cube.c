@@ -5,7 +5,9 @@
  *
  * Amiga version: 80x66 chunky cells of 4x3 pixels (the original renders
  * 134 rows of 4 pixel wide texels), 5 bitplanes: 10 shades for each of the
- * three face colours.  Only the cube's bounding box is converted.
+ * three face colours.  Odd rows are shifted by half a cell (as in the
+ * original) and use a texture that is rounded the other way.  Only the
+ * cube's bounding box is converted.
  */
 #include "kernel.h"
 #include "cube_data.h"
@@ -15,10 +17,11 @@
 #define CPL (40 * CROWS)
 #define CTOP (LINE0 + 1)
 
-void cube_span(u8 *dst, int n, u32 u, u32 v, u32 du, s32 dv,
-               const u8 *tex, const u16 *sh, int add);
+void cube_edge(s32 *end, int rows, s32 x, s32 u, s32 v, s32 dx, s32 du, s32 dv);
+void cube_rows(const s32 *l, const s32 *r, u8 *dst, const u8 *tex,
+               const u8 *sh, const s16 *rec, int rows, int odd);
 void cube_c2p(const u8 *chunky, u8 *tmp, u8 *p4, int ngroups, int nrows,
-              const u8 *lt, const u8 *bt);
+              const u8 *tab);
 
 static const s16 pts[8][3] = {
     {125, 125, 125}, {125, -125, 125}, {-125, -125, 125}, {-125, 125, 125},
@@ -32,18 +35,15 @@ static s32 kx, ky, kz, dis, tx, ty, ls_kx, ls_ky;
 static s32 rx[8], ry[8], rz[8];
 static s16 sx[8], sy[8];
 static u8 *chunky, *tmp[2], *p4buf, *scr[2];
-static u16 *shtab;
+static u8 *tex[3];              /* the texture in each face colour */
+/* 32 KB shared by two sparse tables: C2P, by a pair of cells (c * 4 each),
+ * and the wave offset of each texture row, at v * 256 + 254 */
+static u8 *tab;
+static s16 rec[256];            /* 32768 / n */
+static s32 edges[2][CROWS][3];
 static u32 *cop[2];
 static u16 *colp[2];
-static u32 ltab[64];
-static u8 btab[256];
 static int lights[3] = {-1, -1, -1};
-
-static inline s32 divs16(s32 a, s16 b)
-{
-    __asm__("divs.w %1,%0" : "+d"(a) : "dmi"(b) : "cc");
-    return (s16)a;
-}
 
 #define SIN(a) ((s32)sinit[(a) & 1023])
 #define COS(a) ((s32)sinit[((a) & 1023) + 256])
@@ -105,81 +105,59 @@ static int bx0, bx1, by0, by1;
 
 static void poly(const int *idx, int col)
 {
-    int n, s1, s2, d1, d2, y, ym, i, top = 0;
-    s32 x1, x2, ax1, ax2, u1, v1, u2, v2, au1, av1, au2, av2;
-    int px[4], py[4];
+    int i, r0 = CROWS, r1 = -1, x0 = 32767, x1 = -32768, side = 0;
     for (i = 0; i < 4; i++) {
-        px[i] = sx[idx[i]];
-        py[i] = sy[idx[i]];
-        if (py[i] < py[top]) top = i;
-    }
-#define EDGE(s, d, X, AX, U, AU, V, AV) do { \
-        int dy = py[d] - py[s]; if (dy == 0) dy = 1; \
-        X = ((s32)px[s] << 16) + 0x8000; AX = (((s32)(px[d] - px[s])) << 16) / dy; \
-        U = (s32)txt[s][0] << 16; AU = (((s32)(txt[d][0] - txt[s][0])) << 16) / dy; \
-        V = (s32)txt[s][1] << 16; AV = (((s32)(txt[d][1] - txt[s][1])) << 16) / dy; \
-    } while (0)
-    s1 = s2 = top;
-    d1 = (s1 + 1) & 3;
-    d2 = (s2 - 1) & 3;
-    EDGE(s1, d1, x1, ax1, u1, au1, v1, av1);
-    EDGE(s2, d2, x2, ax2, u2, au2, v2, av2);
-    y = py[top];
-    for (n = 0; n < 4;) {
-        ym = py[d1] < py[d2] ? py[d1] : py[d2];
-        for (; y < ym; y++) {
-            if (!(y & 1) && y >= 0 && y < CROWS * 2) {
-                /* left/right edge in cells (640 wide virtual -> 80 cells) */
-                s32 xa = x1, xb = x2, ua = u1, ub = u2, va = v1, vb = v2;
-                int c0, c1, w, cl;
-                s32 du, dv, uu, vv;
-                if (xa > xb) {
-                    s32 t;
-                    t = xa; xa = xb; xb = t;
-                    t = ua; ua = ub; ub = t;
-                    t = va; va = vb; vb = t;
-                }
-                c0 = ((xa >> 16) - 160 + 2) >> 2;
-                c1 = ((xb >> 16) - 160 + 2) >> 2;
-                w = c1 - c0;
-                if (w > 0) {
-                    du = divs16((ub - ua) >> 8, w);     /* 8.8 per cell */
-                    dv = divs16((vb - va) >> 8, w);
-                    uu = ua >> 8;
-                    vv = va >> 8;
-                    cl = c0;
-                    if (cl < 0) { uu -= du * cl; vv -= dv * cl; cl = 0; }
-                    if (c1 > 80) c1 = 80;
-                    if (c1 > cl) {
-                        int r = y >> 1;
-                        cube_span(chunky + r * 80 + cl, c1 - cl,
-                                  ((u32)(uu & 255) << 24) | (u16)(uu >> 8), vv,
-                                  ((u32)(du & 255) << 24) | (u16)(du >> 8), dv,
-                                  ktex, shtab, (1 + col * NLEV) * 4);
-                        if (cl < bx0) bx0 = cl;
-                        if (c1 > bx1) bx1 = c1;
-                        if (r < by0) by0 = r;
-                        if (r + 1 > by1) by1 = r + 1;
-                    }
-                }
-            }
-            x1 += ax1; u1 += au1; v1 += av1;
-            x2 += ax2; u2 += au2; v2 += av2;
+        int s = i, d = (i + 1) & 3, down = 1, dy, y, n, a, b;
+        s32 ax, au, av;
+        if (sx[idx[i]] < x0) x0 = sx[idx[i]];
+        if (sx[idx[i]] > x1) x1 = sx[idx[i]];
+        if (sy[idx[s]] == sy[idx[d]]) continue;
+        if (sy[idx[s]] > sy[idx[d]]) {
+            down = 0;
+            s = d;
+            d = i;
         }
-        if (py[d1] == py[d2]) {
-            s1 = d1; d1 = (s1 + 1) & 3;
-            s2 = d2; d2 = (s2 - 1) & 3;
-            n += 2;
-            EDGE(s1, d1, x1, ax1, u1, au1, v1, av1);
-            EDGE(s2, d2, x2, ax2, u2, au2, v2, av2);
-        } else if (py[d1] < py[d2]) {
-            s1 = d1; d1 = (s1 + 1) & 3; n++;
-            EDGE(s1, d1, x1, ax1, u1, au1, v1, av1);
-        } else {
-            s2 = d2; d2 = (s2 - 1) & 3; n++;
-            EDGE(s2, d2, x2, ax2, u2, au2, v2, av2);
+        /* rows are at even y from sy[s] up to before sy[d] */
+        a = sy[idx[s]];
+        dy = sy[idx[d]] - a;
+        b = (a + dy - 1) >> 1;
+        a = (a + 1) >> 1;
+        if (a < 0) a = 0;
+        if (b > CROWS - 1) b = CROWS - 1;
+        if (a > b) continue;
+        if (a < r0) r0 = a;
+        if (b > r1) r1 = b;
+        n = b - a + 1;
+        y = 2 * b - sy[idx[s]];
+        ax = ((s32)(sx[idx[d]] - sx[idx[s]]) << 16) / dy;
+        au = ((s32)(txt[d][0] - txt[s][0]) << 24) / dy;
+        av = ((s32)(txt[d][1] - txt[s][1]) << 24) / dy;
+        cube_edge(edges[down][b + 1], n, ((s32)sx[idx[s]] << 16) + 0x8000 + ax * y,
+                  (s32)((u32)txt[s][0] << 24) + au * y, ((s32)txt[s][1] << 24) + av * y,
+                  ax * 2, au * 2, av * 2);
+    }
+    if (r1 < r0) return;
+    /* which side is the left one */
+    for (i = 0; i < 4; i++) {
+        int j = (i + 1) & 3, k = (i + 2) & 3;
+        s32 z = (s32)(sx[idx[j]] - sx[idx[i]]) * (sy[idx[k]] - sy[idx[i]]) -
+                (s32)(sx[idx[k]] - sx[idx[i]]) * (sy[idx[j]] - sy[idx[i]]);
+        if (z) {
+            side = z < 0;
+            break;
         }
     }
+    cube_rows(edges[side][r0], edges[!side][r0], chunky + r0 * 80, tex[col], tab + 254, rec,
+              r1 - r0 + 1, r0 & 1);
+    x0 = (x0 - 160) >> 2;
+    x1 = ((x1 - 158) >> 2) + 1;
+    if (x0 < 0) x0 = 0;
+    if (x1 > 80) x1 = 80;
+    if (x1 <= x0) return;
+    if (x0 < bx0) bx0 = x0;
+    if (x1 > bx1) bx1 = x1;
+    if (r0 < by0) by0 = r0;
+    if (r1 + 1 > by1) by1 = r1 + 1;
 }
 
 static void draw_faces(void)
@@ -215,13 +193,22 @@ void cube_main(void)
     u32 t0;
     chunky = k_alloc(80 * CROWS);
     p4buf = k_alloc(40 * CROWS);
-    shtab = k_alloc(128 * 256);
+    tab = k_alloc(128 * 256);
+    for (i = 0; i < 3; i++) {
+        u8 *d = tex[i] = k_alloc(sizeof(ktex));
+        u32 add = (1 + i * NLEV) * 0x04040404UL;
+        for (j = 0; j < (int)sizeof(ktex); j += 4)
+            *(u32 *)(d + j) = *(const u32 *)(ktex + j) + add;
+    }
+    rec[1] = 32767;
+    for (i = 2; i < 256; i++)
+        rec[i] = 32768 / i;
     for (i = 0; i < 2; i++) {
         scr[i] = k_alloc(CPL * 5);
         tmp[i] = k_alloc(160 * CROWS);
-        cop[i] = k_alloc((64 + CROWS * 9) * 4);
+        cop[i] = k_alloc((64 + CROWS * 10) * 4);
         c = cop[i];
-        *c++ = CMOVE(R_DIWSTRT, 0x2c81);
+        *c++ = CMOVE(R_DIWSTRT, 0x2c83);     /* hides the ragged left edge */
         *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
         *c++ = CMOVE(R_DDFSTRT, 0x0038);
         *c++ = CMOVE(R_DDFSTOP, 0x00d0);
@@ -244,6 +231,7 @@ void cube_main(void)
             int l = CTOP + r, m = (r % 3) == 2 ? 0 : -40;
             if (l == 256) *c++ = CWAIT_PAL;
             *c++ = CWAIT(l & 0xff, 0x07);
+            if (r % 3 == 0) *c++ = CMOVE(R_BPLCON1, (r / 3 & 1) ? 0x22 : 0);
             *c++ = CMOVE(R_BPL1MOD, m);
             *c++ = CMOVE(R_BPL2MOD, m);
         }
@@ -251,15 +239,12 @@ void cube_main(void)
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CEND;
     }
-    /* C2P tables: two cells per plane byte */
-    for (p = 0; p < 2; p++)
+    /* C2P: two cells per plane byte */
+    for (i = 0; i < 32; i++)
         for (j = 0; j < 32; j++) {
-            u32 l = 0;
-            u8 m = p ? 0x0f : 0xf0;
-            for (i = 0; i < 4; i++)
-                if (j & (1 << i)) l |= (u32)m << (24 - 8 * i);
-            ltab[p * 32 + j] = l;
-            btab[p * 128 + j * 4] = (j & 16) ? m : 0;
+            u8 *q = tab + i * 1024 + j * 4;
+            for (p = 0; p < 5; p++)
+                q[p < 4 ? p : 128] = ((i >> p & 1) ? 0xf0 : 0) | ((j >> p & 1) ? 0x0f : 0);
         }
     for (i = 0; i < 3; i++)
         ob[i][0] = 80, ob[i][1] = 0, ob[i][2] = CROWS, ob[i][3] = 0;
@@ -282,7 +267,7 @@ void cube_main(void)
         /* wave offsets of the texture rows for this frame */
         dd = ((frames & 63) + 1);
         for (i = 0; i < 64; i++)
-            shtab[i * 128] = kdist[(i + dd) & 127];
+            *(u16 *)(tab + i * 256 + 254) = *(u16 *)(tab + (i + 64) * 256 + 254) = kdist[(i + dd) & 127];
         /* clear what was drawn last frame */
         for (r = ob[0][2]; r < ob[0][3]; r++)
             memset(chunky + r * 80 + ob[0][0], 0, ob[0][1] - ob[0][0]);
@@ -305,7 +290,7 @@ void cube_main(void)
         k_wait_blitter();
         if (g1 > g0 && r1 > r0) {
             cube_c2p(chunky + r0 * 80 + g0 * 4, tmp[b] + r0 * 160 + g0 * 8, p4buf + r0 * 40 + g0 * 2,
-                     g1 - g0, r1 - r0, (const u8 *)ltab + 128, btab + 128);
+                     g1 - g0, r1 - r0, tab);
             for (p = 0; p < 4; p++) {
                 int rr = r0;
                 while (rr < r1) {

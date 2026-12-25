@@ -2,6 +2,9 @@
  * Second Reality Amiga - kernel core: interrupts, memory, files, parts.
  */
 #include "kernel_int.h"
+#ifndef FPSN
+#define FPSN 100                /* frame counter overlay: updates per sample */
+#endif
 unsigned int unlz_asm(const void *packed, void *dest);
 #define unlz unlz_asm
 
@@ -142,11 +145,11 @@ int k_waitvbl(void)
         if (d >= 2 && d < 100) k_memstat[k_memstat_part & 31] += 0x10000 + d;
 #ifdef DEBUG_OVERLAY
         {
-            /* live: waits and frames in the last 100 waits */
+            /* live: waits and frames in the last FPSN waits */
             extern volatile u32 k_dbg_val;
             static u32 nw, fr, sw;
             nw++; fr += d; if (d >= 2) sw++;
-            if (nw >= 100) { k_dbg_val = (sw << 16) | fr; nw = fr = sw = 0; }
+            if (nw >= FPSN) { k_dbg_val = (sw << 16) | fr; nw = fr = sw = 0; }
         }
 #endif
     }

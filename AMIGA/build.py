@@ -246,7 +246,7 @@ def main():
         defs.append('-DMIXBENCH')
     if os.environ.get('V3PROF'):
         defs.append('-DV3PROF=' + os.environ['V3PROF'])
-    for x in os.environ.get('XDEFS', '').split():
+    for x in os.environ.get('XDEFS', '').replace('+', ' ').split():
         defs.append('-D' + x)
     if os.environ.get('FPSSTAT'):
         defs.append('-DFPSSTAT')

@@ -201,6 +201,9 @@ void part_main(void)
     t0 = k_frames;
     for (;;) {
         u32 now;
+#ifdef CUBE_ONLY
+        break;                          /* test builds: XDEFS=CUBE_ONLY */
+#endif
         if (k_exit()) break;
         if (k_mus_frame > timetable[ttptr]) {
             memset(fade, 0, sizeof(fade));
