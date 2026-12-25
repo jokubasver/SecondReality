@@ -358,6 +358,23 @@ int k_memstat_part;
 
 void *k_alloc(u32 size) { return k_alloc_tag(size, MEM_PART); }
 
+/* WHDLoad with the Fast RAM option: memory for the running part's code,
+ * variables and tables behind the music's pool (see slave.S), stack on top */
+#define FASTPART 0x60000
+#define FASTSTACK 0x2000
+static u8 *fast_base, *fast_pos;
+
+void *k_alloc_fast(u32 size)
+{
+    u8 *p = fast_pos;
+    size = (size + 7) & ~7u;
+    if (!p || size > (u32)(fast_base + FASTPART - FASTSTACK - p))
+        return k_alloc(size);
+    fast_pos = p + size;
+    memset(p, 0, size);
+    return p;
+}
+
 void k_free(void *ptr)
 {
     int i;
@@ -552,11 +569,12 @@ void *k_load(int id) { return k_load_ex(id, 0, MEM_PART); }
 struct part_hdr {
     u32 magic;
     u32 image;
-    u32 bss;
+    u32 chip;           /* the image from here on must be in chip memory */
     u32 entry;
     u32 nrel;
     u32 rel[1];
 };
+void k_call(void (*fn)(void), void *stack);     /* start.S */
 
 void k_run_part(int id)
 {
@@ -571,40 +589,31 @@ void k_run_part(int id)
         k_memstat_part = n++;
     }
 #endif
-    u8 *f;
     struct part_hdr *h;
-    u8 *img;
-    u32 i, bss;
-    void (*entry)(void);
-    {
-        /* read header size first (bss unknown until unpacked): allocate
-         * generously using a second pass */
-        PHASE(0x40000000 | id);
-        alloc_high = 1;
-        f = k_load_ex(id, 0, MEM_PART);
-        h = (struct part_hdr *)f;
-        bss = h->bss;
-        if (bss) {
-            /* reload with room for bss: copy into a fresh block */
-            u8 *g = k_alloc_tag(k_dir[id].size + bss + 8, MEM_PART);
-            memcpy(g, f, k_dir[id].size);
-            k_free(f);
-            f = g;
-            h = (struct part_hdr *)f;
-        }
-        alloc_high = 0;
-    }
+    u8 *img, *cpu;
+    u32 i;
+    PHASE(0x40000000 | id);
+    alloc_high = 1;
+    h = k_load_ex(id, 0, MEM_PART);
+    alloc_high = 0;
     release_after();
-    img = (u8 *)&h->rel[h->nrel];
-    for (i = 0; i < h->nrel; i++)
-        *(u32 *)(img + h->rel[i]) += (u32)img;
-    memset(img + h->image, 0, bss);
+    img = cpu = (u8 *)&h->rel[h->nrel];
+    if (fast_base && h->chip + FASTSTACK <= FASTPART) {
+        /* all but the custom chips' data to fast memory */
+        cpu = fast_base;
+        memcpy(cpu, img, h->chip);
+        fast_pos = cpu + ((h->chip + 7) & ~7u);
+    }
+    for (i = 0; i < h->nrel; i++) {
+        u32 r = h->rel[i], *p = (u32 *)((r < h->chip ? cpu : img) + r);
+        *p += (u32)(*p < h->chip ? cpu : img);
+    }
     k_flush_cache();
-    entry = (void (*)(void))(img + h->entry);
     k_vbl_hook = NULL;
     k_copper_hook = NULL;
     PHASE(0x50000000 | id);
-    entry();
+    k_call((void (*)(void))(cpu + h->entry), cpu == img ? 0 : fast_base + FASTPART);
+    fast_pos = 0;
     PHASE(0x5f000000 | id);
     k_vbl_hook = NULL;
     k_copper_hook = NULL;
@@ -697,6 +706,7 @@ void k_check_chip(void);
  * 16574 Hz, 2 = the same at 8287 Hz (slower accelerators); 0 or the
  * floppy version: 4 voices on Paula */
 u32 k_whd_custom1 __attribute__((section(".data"))) = 0;   /* set before the bss is cleared */
+u32 k_whd_custom2 __attribute__((section(".data"))) = 0;   /* CUSTOM2: use fast memory for the effects */
 int k_music8;
 
 void kmain(void)
@@ -713,6 +723,12 @@ void kmain(void)
     k_check_chip();
     if (k_whd_resload && (k_whd_custom1 == 1 || k_whd_custom1 == 2))
         k_music8 = k_whd_custom1 == 1 ? 2 : 1;
+    {
+        u8 *k_fast_pool(void);
+        u8 *p = k_fast_pool();
+        if (p && k_whd_custom2)
+            fast_base = p + 0x58000;
+    }
     /* audio low-pass ("LED") filter off: the power LED dims, the music
      * keeps its treble */
     CIAA_DDRA |= 0x02;

@@ -17,6 +17,6 @@ perm[0], perm[d0] = d0, 0
 q = [q[perm[i]] for i in range(32)]
 idx = [[perm[v] for v in r] for r in idx]
 H = gfxconv.Header('endlogo_data.h')
-H.array('epic', b''.join(gfxconv.planes(idx, 5, width=320)))
+H.array('epic', b''.join(gfxconv.planes(idx, 5, width=320)), chip=True)
 H.array('epal', gfxconv.pal6(q))
 H.write(out)

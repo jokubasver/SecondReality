@@ -83,7 +83,7 @@ void part_main(void)
         memset(buf[x], 0, PL * 4);
         build_copper(x);
     }
-    tab = k_alloc(CIRCLES * sizeof(*tab));
+    tab = k_alloc_fast(CIRCLES * sizeof(*tab));
     build_tab();
     memset(putki, 0, sizeof(putki));
     k_set_copper(cop[0]);

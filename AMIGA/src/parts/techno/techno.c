@@ -229,7 +229,7 @@ static void interference(void)
 
 /* ------------------------------------------------------------------ 2 */
 static u8 *bplane;               /* 1 plane 320x200 */
-static u32 simple_cop[32];
+static u32 simple_cop[32] CHIPDATA = { 0 };
 static u16 *simple_col;
 
 static void simple_screen(u8 *plane, u16 col0, u16 col1)

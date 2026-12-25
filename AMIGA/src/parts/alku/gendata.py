@@ -13,7 +13,7 @@ import horizon
 idx, qpal, pal = horizon.alku_horizon()
 pl = gfxconv.planes(idx, 4, width=656, xoff=16)
 for i in range(4):
-    H.array('pic_plane%d' % i, pl[i])
+    H.array('pic_plane%d' % i, pl[i], chip=True)
 H.array('pic_pal', gfxconv.pal6(qpal))
 
 # text colours = picture palette entries 1..3 (6 bit)
@@ -78,8 +78,8 @@ intro = [
 for n, lines in enumerate(intro):
     y0, r = crop(halve(render(lines)))
     p = gfxconv.planes(r, 2, width=320)
-    H.array('intro%d_p0' % n, p[0])
-    H.array('intro%d_p1' % n, p[1])
+    H.array('intro%d_p0' % n, p[0], chip=True)
+    H.array('intro%d_p1' % n, p[1], chip=True)
     H.define('INTRO%d_Y' % n, y0)
     H.define('INTRO%d_H' % n, len(r))
 
@@ -95,7 +95,7 @@ for n, lines in enumerate(credits):
     y0, r = crop(halve(full))
     r = [[1 if v >= 2 else 0 for v in row] for row in r]
     p = gfxconv.planes(r, 1, width=320)
-    H.array('cred%d' % n, p[0])
+    H.array('cred%d' % n, p[0], chip=True)
     H.define('CRED%d_Y' % n, y0 - 25)     # relative to the picture top
     H.define('CRED%d_H' % n, len(r))
 

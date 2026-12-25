@@ -67,7 +67,7 @@ for y0 in range(0, 200, NV):
     G.append(group(full[y0:y0 + NV]))                   # full rows
 G.append(group([]))                                      # empty (bottom)
 H = gfxconv.Header('jplogo_data.h')
-H.array('jpic', b''.join(G))
+H.array('jpic', b''.join(G), chip=True)
 H.array('jpal', gfxconv.pal6(cols))
 H.define('NV', NV)
 H.define('GROUP', NV * 32 * 5)

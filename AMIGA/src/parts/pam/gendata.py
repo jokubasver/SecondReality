@@ -74,7 +74,7 @@ H.define('PAM_BANDS_SIZE', len(blob))
 print('packed frames', len(packed))
 pl = gfxconv.planes(bgrows, 4, width=320)
 for i in range(4):
-    H.array('pam_bg%d' % i, pl[i])
+    H.array('pam_bg%d' % i, pl[i], chip=True)
 H.array('pam_pal', gfxconv.pal6(allpal))
 H.write(out)
 print('bands', len(blob))

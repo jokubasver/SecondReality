@@ -34,7 +34,7 @@ drive the demo asks for disk 2; with a second drive it reads DF1.
 
 The build also writes `build/whdload/SecondReality` (`SecondReality.slave`,
 `disk.1`, `disk.2`, `ReadMe`).  The slave (`src/whdload/slave.S`) loads both
-disk images into ExpMem (1.8 MB), copies the kernel to 0x400 and enters it
+disk images into ExpMem (2.5 MB with the pools for the options), copies the kernel to 0x400 and enters it
 at 0x408; the kernel then reads files from memory instead of the drive.
 F10 quits; the demo returns to WHDLoad after the end scroller.
 
@@ -46,6 +46,18 @@ memory and calls the slave):
     FAST_MEM=8192 EMU_ARGS="--floppy_drive_1=build/SecondReality1.adf \
       --floppy_drive_2=build/SecondReality2.adf" tools/emu.sh build/whdtest.adf w 100
 
+`WHD_CUSTOM1=n` and `WHD_CUSTOM2=n` in the environment of `whdtest.py` set
+the options; `--cpu=68020` in `EMU_ARGS` emulates an accelerator.
+
+Options (both off by default, set in the WHDLoad window or as tooltypes):
+
+- `CUSTOM1`, music: 0 = the floppy version's 4 voices, 1 or 2 = all 8 voices
+  mixed by the CPU at 16.5 or 8.3 kHz.
+- `CUSTOM2=1`, effects in fast RAM: `k_run_part` puts a part's code, data,
+  variables and the stack in ExpMem, and `k_alloc_fast` its big tables.
+  Data that the custom chips read has to stay in chip memory: mark it with
+  `chip=True` (`gfxconv.Header.array`) or `CHIPDATA`, or use `k_alloc`.
+
 Release files are in `dist/`.
 
 ## Structure
@@ -56,7 +68,9 @@ Release files are in `dist/`.
 - `src/parts/NAME`: one directory per part; `gendata.py` converts the
   original data into C headers (in `build/gen`), the part is linked as a
   relocatable image against the kernel.
-- `src/common`: the VISU 3D engine port (U2A, U2E) and helpers.
+- `src/common`: the VISU 3D engine port (U2A, U2E) and helpers: `v3xform.S`
+  (points, from products shared between points with equal coordinates),
+  `v3poly.S` (culling, polygon edges, small polygons, the chain of blits).
 - `tools`: converters (S3M to Paula register streams, pictures, VISU
   scenes), the packer, the disk image writer, emulator scripts;
   `tools/host` runs the VISU engine natively for testing.
@@ -85,21 +99,18 @@ as a stream of Paula register writes; the DIS music sync calls
   order 92, which makes room for the last parts.
 - The audio filter ("LED") is switched off.
 
-Software mixer (prototype, off by default): `MIXMASK=8` (5 voices: Paula
-channel 3 plays 2 voices mixed by the CPU) or `MIXMASK=12` (6 voices:
-channels 2 and 3 each mix 2) when building; `rm -rf build/music` after
-changing it.  `src/kernel/mixer.c`/`mixasm.S` mix 128 sample blocks at
-8287 Hz from the audio interrupt (at interrupt level 2); the converter
-sends mixed voices' events a tick early to make up for the block latency.
-Measured on a 68000 (FS-UAE, cycle exact, idle loop count with the
-`test` part as CPU meter): 5 voices cost 16.6% of the CPU, 6 voices 31.6%
-(the inner loop alone ~28%).  `s3m2paula.py --mixmask N --wav` renders
-what the Amiga plays, mixer included.
+Software mixer (`src/kernel/mixer.c`/`mixasm.S`): only used with WHDLoad's
+`CUSTOM1` option, where it plays all 8 voices, two per Paula channel, from
+the audio interrupt.  The floppy version's build can also use it for fewer
+voices: `MIXMASK=8` (5 voices) or `MIXMASK=12` (6 voices); `rm -rf
+build/music` after changing it.  At 8287 Hz on a 68000, 5 voices cost 16.6%
+of the CPU and 6 voices 31.6%, too much for the effects, so the floppy
+version plays 4 voices.
 
 `tools/musdiff.py` renders the original 8 voice mix and the conversion and
 reports where they differ (`--wav` writes both).
 
-## The parts## The parts
+## The parts
 
 Everything is timed by the music like the original; effects that ran at
 70 frames per second on VGA are scaled to the Amiga's 50.
@@ -107,18 +118,18 @@ Everything is timed by the music like the original; effects that ran at
 | part | Amiga version |
 |------|---------------|
 | ALKU | horizon pictures and the scrolling texts |
-| U2A | VISU engine: ships over the horizon (slow on heavy frames) |
+| U2A | VISU engine: ships over the horizon (6-7 frames per update for the mothership, 15-18 for the fighters) |
 | PAM | the explosion animation, unpacked band by band |
 | BEGLOGO | title picture from white |
-| GLENZ | zoomer, plate, glenz vectors (blitter XOR fill) |
-| TUNNELI | dot tunnel (asm plotter) |
+| GLENZ | zoomer, plate, glenz vectors (blitter XOR fill, only the changed area is cleared) |
+| TUNNELI | dot tunnel (mirrored pairs of dots from a table made at the start) |
 | TECHNO | interference circles, beat columns, bars, the troll |
 | PANICEND | the dot and the fade |
 | MNTSCRL | text lighting up the landscape (1 plane mapper) |
-| LNS&ZOOM | reveal, lens (2x2 cells, movep C2P, blitter cookie cut), rotozoomer (4x4 cells), 25 fps |
+| LNS&ZOOM | reveal, lens (2x2 cells, three tint zones), rotozoomer (4x4 cells), both from a calmer texture than the full picture |
 | PLZPART | copper plasma (40x70 cells of 12 bit colour, the two plasmas mixed by a checkerboard plane), textured plasma cube (5 planes, 10 shades per face colour) |
-| MINVBALL | 384 bouncing balls with shadows, copper floor |
-| RAYSCRL | sword reflections as a tint plane over the raytraced picture |
+| MINVBALL | 512 bouncing balls with shadows, copper floor |
+| RAYSCRL | sword reflections as colours of their own over the raytraced picture, only changed columns are drawn |
 | 3DSINFLD | voxel waves: copper chunky 40x70, ray march generated from DOLOOP.C |
 | JPLOGO | the picture at 7 widths, copper modulos do the bounce and bulge |
 | U2E | VISU engine: the city |

@@ -36,7 +36,7 @@ for n in names:
     idx = [[perm[v] for v in r] for r in idx]
     pics.append(b''.join(gfxconv.planes(idx, 4, width=160)))
     pals += gfxconv.pal6(q)
-H.array('cpics', b''.join(pics))
+H.array('cpics', b''.join(pics), chip=True)
 H.array('cpals', pals)
 H.define('NPICS', len(names))
 # font: FONA.INC, 32 rows of 1500

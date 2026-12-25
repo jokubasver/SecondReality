@@ -81,9 +81,11 @@ class Header:
         self.name = name
         self.parts = ['/* generated */\n']
 
-    def array(self, name, data, ctype='u8', align=2):
+    def array(self, name, data, ctype='u8', align=2, chip=False):
+        """chip: read by the custom chips (display, blitter)"""
         vals = list(data)
-        s = 'static const %s %s[%d] __attribute__((aligned(%d))) = {\n' % (ctype, name, len(vals), align)
+        s = 'static const %s %s[%d] __attribute__((aligned(%d)%s)) = {\n' % (
+            ctype, name, len(vals), align, ', section(".chip.ro")' if chip else '')
         for i in range(0, len(vals), 24):
             s += '    ' + ','.join(str(v) for v in vals[i:i + 24]) + ',\n'
         s += '};\n'

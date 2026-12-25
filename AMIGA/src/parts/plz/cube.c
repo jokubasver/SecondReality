@@ -191,11 +191,11 @@ void cube_main(void)
     int i, b = 0, r, j, p;
     int ob[3][4], lastplus = -32;                        /* bounding boxes of the last frames */
     u32 t0;
-    chunky = k_alloc(80 * CROWS);
+    chunky = k_alloc_fast(80 * CROWS);
     p4buf = k_alloc(40 * CROWS);
-    tab = k_alloc(128 * 256);
+    tab = k_alloc_fast(128 * 256);
     for (i = 0; i < 3; i++) {
-        u8 *d = tex[i] = k_alloc(sizeof(ktex));
+        u8 *d = tex[i] = k_alloc_fast(sizeof(ktex));
         u32 add = (1 + i * NLEV) * 0x04040404UL;
         for (j = 0; j < (int)sizeof(ktex); j += 4)
             *(u32 *)(d + j) = *(const u32 *)(ktex + j) + add;

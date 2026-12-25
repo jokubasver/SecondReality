@@ -399,7 +399,7 @@ void part_main(void)
     mk_tabs();
     /* MNTSCRL has faded out: release its memory before allocating */
     k_set_copper(k_empty_copper);
-    tex = k_alloc(131072);
+    tex = k_alloc_fast(131072);
     for (i = 0; i < 2; i++) {
         scr[i] = k_alloc(PL * 5);
         cop[i] = k_alloc(64 * 4);

@@ -13,6 +13,6 @@ rows = [r[320:640] for r in idx]
 pl = gfxconv.planes(rows, 4, width=320)
 H = gfxconv.Header('u2a_bg.h')
 for i in range(4):
-    H.array('bg_plane%d' % i, pl[i])
+    H.array('bg_plane%d' % i, pl[i], chip=True)
 H.array('bg_pal', [((c[0] >> 4) << 8) | ((c[1] >> 4) << 4) | (c[2] >> 4) for c in qpal], 'u16')
 H.write(out)

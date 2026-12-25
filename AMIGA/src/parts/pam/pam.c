@@ -171,7 +171,7 @@ void part_main(void)
     k_waitvbl();
     k_vbl_hook = NULL;
     {
-        static u32 white[4] = { CMOVE(R_BPLCON0, 0x0200), CMOVE(R_COLOR00, 0xfff), CEND, CEND };
+        static u32 white[4] CHIPDATA = { CMOVE(R_BPLCON0, 0x0200), CMOVE(R_COLOR00, 0xfff), CEND, CEND };
         k_set_copper(white);
     }
 }

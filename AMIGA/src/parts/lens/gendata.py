@@ -52,7 +52,7 @@ idx = [[perm[v] for v in r] for r in idx]
 zidx = [[perm[v] for v in r] for r in zidx]
 H = gfxconv.Header('lens_data.h')
 H.define('PAD', PAD)
-H.array('pic', b''.join(gfxconv.planes(idx, 4, width=320)))
+H.array('pic', b''.join(gfxconv.planes(idx, 4, width=320)), chip=True)
 # chunky picture, values c*4, PAD rows of colour 0 around it
 ch = bytes(PAD * 320) + bytes(v * 4 for r in zidx for v in r) + bytes(PAD * 320)
 H.array('chunky', ch)
@@ -143,7 +143,7 @@ for y in range(LH):
         for i in range(16):
             v = v * 2 + bits[w * 16 + i]
         mask.append(v)
-H.array('lmask', mask, 'u16')
+H.array('lmask', mask, 'u16', chip=True)
 H.define('LENSW', LW)
 H.define('LENSH', LH)
 H.define('CROWS', CH)

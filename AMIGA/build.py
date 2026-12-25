@@ -108,7 +108,7 @@ def build_kernel(defs):
     objs = compile_dir(srcs, os.path.join(B, 'obj/kernel'), defs)
     elf = os.path.join(B, 'kernel.elf')
     run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', ] +
-        ([] if '--release' in sys.argv else ['--defsym=_klimit=0xAC00']) +   # test kernels: 5 KB of stack
+        ([] if '--release' in sys.argv else ['--defsym=_klimit=0xAE00']) +   # test kernels: 4.5 KB of stack
         ['-T', os.path.join(ROOT, 'tools/kernel.ld'), '-o', elf] + objs)
     run([OBJCOPY, '-O', 'binary', elf, os.path.join(B, 'kernel.bin')])
     return elf

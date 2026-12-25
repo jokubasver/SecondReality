@@ -17,7 +17,7 @@ fail_1:	move.w	#0x00f,0xdff180
 ok_1:
 	lea	images(pc),a0
 	move.l	d0,(a0)
-	move.l	#2*ADF_SIZE+0x58000,d0	| ExpMem: images + fast pool (slave FASTPOOL)
+	move.l	#2*ADF_SIZE+0x58000+0x60000,d0	| ExpMem: images + fast pools (slave FASTPOOL, FASTPART)
 	moveq	#4,d1
 	jsr	-198(a6)
 	tst.l	d0
@@ -147,14 +147,17 @@ r_setcacr:
 	move.l	(sp)+,d0		| old
 	movem.l	(sp)+,d1-d2
 	rts
-| Control: CUSTOM1_GET answers WHD_CUSTOM1 (set when building the test disk)
+| Control: CUSTOM1/2_GET answer WHD_CUSTOM1/2 (set when building the test disk)
 r_control:
 	move.l	a0,-(sp)
 1:	tst.l	(a0)
 	beq.s	3f
 	cmp.l	#0x88000007,(a0)
-	bne.s	2f
+	bne.s	4f
 	move.l	#WHD_CUSTOM1,4(a0)
+4:	cmp.l	#0x88000008,(a0)
+	bne.s	2f
+	move.l	#WHD_CUSTOM2,4(a0)
 2:	addq.l	#8,a0
 	bra.s	1b
 3:	move.l	(sp)+,a0

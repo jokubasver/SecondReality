@@ -15,8 +15,11 @@ Slave=SecondReality.slave.
 Requirements:
   - WHDLoad 10 or newer
   - 1 MB chip memory (the demo is written for 1 MB chip, OCS/ECS)
-  - about 2.2 MB of other memory (both disk images are kept in memory, so
-    the demo never waits for a disk, plus room for the 8 voice music)
+  - about 2.5 MB of other memory (both disk images are kept in memory, so
+    the demo never waits for a disk, plus room for the two options below)
+
+Both options are off by default; the demo then runs as it does on a plain
+Amiga 500.
 
 Music (setting "Music" in the WHDLoad window, WHDLoad 17 or newer; or the
 tooltype CUSTOM1):
@@ -28,6 +31,13 @@ tooltype CUSTOM1):
                             accelerators (CUSTOM1=2)
 With 8 voices the mixer works from a copy of the samples in
 fast memory (part of the memory the slave asks WHDLoad for).
+
+Effects in Fast RAM (checkbox in the WHDLoad window, WHDLoad 17 or newer; or
+the tooltype CUSTOM2=1):
+  The effects' code, variables and tables run from fast memory.  Without it
+  everything is in chip memory, which an accelerator cannot read any faster
+  than an Amiga 500 does.  Use it with a PiStorm or any accelerator with
+  its own memory; it has no use on a 68000 without fast memory.
 
 Quit with F10 at any time (or the quit key set in WHDLoad); the demo also
 returns to WHDLoad by itself after the end scroller.

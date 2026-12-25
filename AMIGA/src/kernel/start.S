@@ -13,10 +13,11 @@ _start:
 	.ascii	"WHDK"
 | WHDLoad entry (0x408): the slave has copied the image to its link address
 | and calls us in supervisor mode with a0 = disk images (ExpMem), a1 =
-| resload base, d0 = quit key, d1 = CUSTOM1 tooltype.
+| resload base, d0 = quit key, d1, d2 = CUSTOM1, CUSTOM2 tooltypes.
 whd_entry:
 	move.w	#0x2700,sr
 	move.l	d1,k_whd_custom1
+	move.l	d2,k_whd_custom2
 	move.l	a0,k_ramdisk
 	move.l	a1,k_whd_resload
 	move.b	d0,k_whd_quitkey
@@ -200,6 +201,22 @@ k_set_ipl:
 	or.w	#0x2000,d0
 	move.w	d0,sr
 	rts
+
+| void k_call(void (*fn)(void), void *stack): calls fn on another stack
+| (0: on this one)
+	.globl	k_call
+k_call:
+	move.l	4(sp),a0
+	move.l	8(sp),d0
+	beq.s	1f
+	move.l	a2,-(sp)
+	move.l	sp,a2			| (fn keeps a2)
+	move.l	d0,sp
+	jsr	(a0)
+	move.l	a2,sp
+	move.l	(sp)+,a2
+	rts
+1:	jmp	(a0)
 
 | void k_whd_quit(void) -- returns to WHDLoad (resload_Abort, TDREASON_OK)
 	.globl	k_whd_quit
