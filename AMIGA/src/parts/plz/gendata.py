@@ -20,7 +20,6 @@ def inc(name, kw):
 # as fine texture at 4 pixel steps; at the Amiga's coarser sampling they
 # alias into noise, so the tables are rebuilt without them.
 D = math.pi * 2 / 4096
-psini = [int(math.sin(a * D) * 55 + math.sin(a * D * 6) * 5 + 64) for a in range(16384)]
 l4 = [int((math.sin(a * D) * 55 + math.sin(a * D * 5) * 8 + 64) * 8) for a in range(8192)]
 l16 = [int((math.sin(a * D) * 55 + math.sin(a * D * 4) * 5 + 64) * 16) for a in range(8192)]
 ptau = [int(x) for x in open(os.path.join(SRC, 'PTAU.PRE')).read().replace('{', '').replace('}', '').replace(';', '').split(',') if x.strip()]
@@ -29,16 +28,42 @@ ptau += [0] * (256 - len(ptau))
 H = gfxconv.Header('plz_data.h')
 # value = P[c1 + 80x + L16[R - 8x]] + P[S2 - 8x + L4[Q + 96x]]
 #   R = c2 + y + 320, S2 = c3 + 2y + 320, Q = c4 + y
-# rearranged so the per-column offsets are constants:
-#   term1 = P[(c1 + 10R) + A[j]],  A[j] = L16[j] - 10j,       j = R - 8x
-#   term2 = P[(S2 + Q/12) + B[j]], B[j] = L4[j] - floor(j/12), j = Q + 96x
-# all as byte offsets into the word table Pw = 2 * psini
-# P has a period of 4096: A is kept in 0..4095 (16 bit offsets) and the
-# line part (c1 + 10R) is taken & 4095
-psini = [psini[a % 4096] for a in range(16384)]
-H.array('pw', [2 * v for v in psini], 'u16')
-H.array('ta', [2 * ((l16[j] - 10 * j) % 4096) for j in range(8192)], 's16')
-H.array('tb', [2 * l4[j] - 2 * (j // 12) for j in range(8192)], 's16')
+# With the index of the first rearranged it is, for b = R - 8x,
+#   P[(c1 + 10R) + L16[b] - 10b]
+# so a row of the screen is a row of the texture T1[a][b] = P[a + L16[b] - 10b]
+# with a in steps of 16 and b in steps of 8: 40 bytes next to each other.
+# Likewise, for b = Q + 96x,
+#   P[(S2 + Q/12) + L4[b] - b/12]
+# is a row of T2[a][b], b in steps of 24, sorted so that every fourth is next
+# to each other.
+HALF, ROWSTEP = 35, 8           # rows per picture and y from one to the next
+# T1's rows are 5 * 16 apart, as far as a screen row's are: so the next one is
+# always STRIDE1 on, and one byte back
+XROWS1 = 16 * ((256 + HALF + 15) // 16)
+STRIDE1 = HALF + 512 + 40
+off1 = []
+for i in range(STRIDE1):
+    b = (-(i - HALF) * 8 + 4) & 4095
+    off1.append((l16[b] - 10 * b + 8) & 4095)
+STRIDE2 = 4 * 84
+XROWS2 = 16 * ((256 + 24 + HALF + 15) // 16)
+off2 = []
+for i in range(STRIDE2):
+    b = 24 * (i // 84) + 12 + 96 * (i % 84)
+    off2.append((l4[b & 4095] - b // 12 + 8) & 4095)
+at2 = []                        # by Q / 8: where a row starts
+for q in range(512 + HALF):
+    Q = (q * 8 + 4) & 4095
+    c, p = Q // 96, Q % 96 // 24
+    at2.append(p * 84 + c + STRIDE2 * ((2 * p + 1 + 8 * c) >> 4))
+for n in ('HALF', 'STRIDE1', 'STRIDE2', 'XROWS1', 'XROWS2'):
+    H.define(n, globals()[n])
+open(os.path.join(out, 'plz_sizes.i'), 'w').write('HALF = %d\nSTRIDE1 = %d\nSTRIDE2 = %d\n' % (HALF, STRIDE1, STRIDE2))
+# even, so that the sum of two is the byte offset of a word
+H.array('wave', [2 * round((math.sin(a * D) * 55 + math.sin(a * D * 6) * 5 + 64) / 2) for a in range(8192)])
+H.array('off1', off1, 'u16')
+H.array('off2', off2, 'u16')
+H.array('at2', at2, 's16')
 
 # palettes (PLZ.C init_plz), 6 bit; entry 0 stays black
 pals = [[0] * 768 for _ in range(5)]

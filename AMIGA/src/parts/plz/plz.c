@@ -7,11 +7,11 @@
  * plasmas (k and l parameter sets) as a checkerboard of single pixels
  * that the eye blends; here each cell is the average of both.  A row is
  * two lines, the second 4 pixels to the side, which softens the cells.
- * The plasma moves slowly, so an update redraws every other row in the
- * displayed list; only while it drops down the screen or fades are the
- * lists double buffered.
- * Palette changes drop the plasma down the screen and fade the next one
- * in, timed by the music as before.
+ * The waves come from two textures that hold a row of the plasma next to
+ * each other for all its positions (gendata.py).  Each frame redraws every
+ * other row in the list on the screen.
+ * Palette changes drop the plasma down the screen (its lines in the copper
+ * list move) and fade the next one in, timed by the music as before.
  */
 #include "kernel.h"
 #include "plz_data.h"
@@ -19,21 +19,25 @@
 #define LINE0 0x48
 #define NLINES 200
 #define LSLOT 172                       /* bytes per copper line */
-#define PLINES 140                      /* plasma lines */
+#define PLINES (4 * HALF)               /* plasma lines */
 #define PTOP 30                         /* top line of the plasma */
 #define HPOS 0x38
+#define NCOL 125
 
-void plz_k(const u16 *p1, const s16 *ta, u16 *buf, const s16 *tb,
-           const u16 *p2, const u16 *pal);
-void plz_l(const u16 *p1, const s16 *ta, u16 *cop, const u16 *buf,
-           const s16 *tb, const u16 *p2, const u16 *pal);
+struct rows {
+    const u8 *k1, *k2, *l1, *l2;
+    const u16 *palk, *pall;
+    u8 *cop;
+    const s16 *tk, *tl;
+};
+void plz_rows(const struct rows *r);
+void plz_tex1(u8 *dst, const u8 *wave, const u16 *off, int cols, int chunks);
+void plz_tex2(u8 *dst, const u8 *wave, const u16 *off, int cols, int chunks);
 void cube_main(void);
 
-static u32 *cop[2];
-static u8 *lines[2];                    /* first line slot */
-static int back;                        /* list being drawn */
-static u16 coltab[257], coltab2[257];   /* half colours for the k and l plasma */
-static u16 bg = 0xfff;               /* palette colour 0: outside the plasma */
+static u8 *lines;                       /* the plasma's lines */
+static u8 *tex1, *tex2;
+static u16 colk[NCOL], coll[NCOL];      /* half colours for the k and l plasma */
 
 /* plasma parameters (moved every 70 Hz frame by the copper routine) */
 static s16 k1 = 3500, k2 = 2300, k3 = 3900, k4 = 3670;
@@ -51,31 +55,26 @@ static const s32 timetable[6] = {
 
 /* copper "drop" and palette fade state (COPPER.ASM do_drop) */
 static int cop_drop, top = PTOP, curpal, newpal;
-static u16 fade[768];                   /* 8.8 fixed point, like fadepal */
 static const u8 *fadesrc;
+static int fade;                        /* steps done */
 static int fadeneg;                     /* first palette: fades from white */
 
-static void set_coltab(void)
+static void set_colours(void)
 {
+    static u16 half[64], half2[64];
+    const u8 *p = fadesrc;
     int i;
     /* half of the 6 bit colours in 4 bits, one table rounded down and the
      * other to the nearest, so that the sum reaches 15 */
-    for (i = 0; i < 256; i++) {
-        const u16 *f = fade + i * 3;
-        int r = (f[0] >> 8) & 63, g = (f[1] >> 8) & 63, b = (f[2] >> 8) & 63;
-        coltab[i] = ((r >> 3) << 8) | ((g >> 3) << 4) | (b >> 3);
-        coltab2[i] = (((r + 4) >> 3) << 8) | (((g + 4) >> 3) << 4) | ((b + 4) >> 3);
+    for (i = 0; i < 64; i++) {
+        int v = fadeneg ? 63 - (muls16(63 - i, fade) >> 7) : muls16(i, fade) >> 5;
+        half[i] = v >> 3;
+        half2[i] = (v + 4) >> 3;
     }
-    coltab[256] = coltab[0];
-    coltab2[256] = coltab2[0];
-}
-
-static void fade_step(void)
-{
-    int i;
-    for (i = 0; i < 768; i++) {
-        int p = fadesrc[i];
-        fade[i] += fadeneg ? (u16)((p - 63) * 2) : (u16)(p * 8);
+    /* (the waves' sum is even) */
+    for (i = 0; i < NCOL; i++, p += 6) {
+        colk[i] = (half[p[0]] << 4 | half[p[1]]) << 4 | half[p[2]];
+        coll[i] = (half2[p[0]] << 4 | half2[p[1]]) << 4 | half2[p[2]];
     }
 }
 
@@ -89,126 +88,125 @@ static void tick70(void)
     cop_drop++;
     if (cop_drop <= 64) {
         int c = cop_drop;
-        top = ((c * c / 4 * 43 / 128 + 60) / 2) & ~1;    /* whole rows */
+        top = (c * c / 4 * 43 / 128 + 60) / 2;
         return;
     }
-    /* the fade ends after step 96 (or 255 for the first palette, which
-     * starts at 128): running on to 255 wrapped every colour around */
-    if (cop_drop >= 256 || (cop_drop < 128 && cop_drop > 64 + 32)) { cop_drop = 0; return; }
     if (cop_drop == 65) {
         top = NLINES;                   /* hidden for a frame */
         k1 = ik[0]; k2 = ik[1]; k3 = ik[2]; k4 = ik[3];
         l1 = il[0]; l2 = il[1]; l3 = il[2]; l4 = il[3];
+        fadesrc = plzpal + 768 * curpal++;
+        fadeneg = 0;
+        fade = 0;
+        newpal = 1;
         return;
     }
-    fade_step();
+    /* 32 steps, or 128 for the first palette (which starts at 128) */
+    fade++;
     newpal = 1;
+    if (fade == (fadeneg ? 128 : 32)) cop_drop = 0;
 }
 
-/* one row (two lines): y = line of the original (280 lines), sampled in the
- * middle of the two staggered cells (column 2x + 1.5 of the original) */
-static void row(int y, u16 *ln)
+/* every other row, from the first or the second on; y = line of the
+ * original (280 lines), sampled in the middle of the two staggered cells
+ * (column 2x + 1.5 of the original) */
+static const u8 *row1(int c1, int c2, int y)
 {
-    static u16 buf[40];
-    int R = k2 + y + 320, S2 = k3 + 2 * y + 320, Q = k4 + y;
-    plz_k(pw + ((k1 + 10 * R) & 4095), ta + R - 6, buf, tb + Q + 72, pw + S2 + Q / 12, coltab);
-    R = l2 + y + 320; S2 = l3 + 2 * y + 320; Q = l4 + y;
-    plz_l(pw + ((l1 + 10 * R) & 4095), ta + R - 6, ln, buf, tb + Q + 72, pw + S2 + Q / 12, coltab2);
+    int R = c2 + y + 320 - 6, b = R >> 3, a = (c1 + 60 + 10 * (8 * b + 4)) >> 4;
+    /* row n of the texture is for a = 5n (mod 256) */
+    return tex1 + mulu16((a * 205) & 255, STRIDE1) + HALF + (-b & 511);
 }
 
-/* the blend of both plasmas into list k, every step'th row from first */
-static void draw(int k, int first, int step)
+static const u8 *row2(int c3, int y)
 {
-    int l;
-    u8 *ln = lines[k] + (top + 2 * first) * LSLOT;
-    for (l = top + 2 * first; l < top + PLINES && l < NLINES; l += 2 * step, ln += 2 * step * LSLOT)
-        row(2 * (l - top) + 1, (u16 *)ln);
+    return tex2 + mulu16(((c3 + 2 * y + 320 - 6) >> 4) & 255, STRIDE2);
 }
 
-static void clear_lines(int a, int b)
+static void draw(int half)
 {
-    int l, x, k;
-    if (a < 0) a = 0;
-    if (b > NLINES) b = NLINES;
-    for (k = 0; k < 2; k++)
-        for (l = a; l < b; l++) {
-            u16 *p = (u16 *)(lines[k] + l * LSLOT) + 3;
-            for (x = 0; x < 40; x++, p += 2)
-                *p = bg;
-        }
+    static struct rows r;
+    int y = 4 * half + 1;
+    r.k1 = row1(k1, k2, y);
+    r.k2 = row2(k3, y);
+    r.tk = at2 + (((k4 + y + 72) & 4095) >> 3);
+    r.l1 = row1(l1, l2, y);
+    r.l2 = row2(l3, y);
+    r.tl = at2 + (((l4 + y + 72) & 4095) >> 3);
+    r.palk = colk;
+    r.pall = coll;
+    r.cop = lines + 2 * half * LSLOT;
+    plz_rows(&r);
 }
 
-static u32 *hdrcol[2];
-
-static void set_bg(u16 c)
+/* the plasma's first line on the screen (0..199 are shown) */
+static void place(int y)
 {
-    int l, k;
-    bg = c;
-    for (k = 0; k < 2; k++) {
-        hdrcol[k][0] = CMOVE(R_COLOR00, c);
-        for (l = 0; l < NLINES; l++)
-            ((u16 *)(lines[k] + l * LSLOT))[41 * 2 + 1] = c;
+    static int old = NLINES;
+    int i, l, d = y - old;
+    u8 *p = lines;
+    for (i = 0; i < PLINES; i++, p += LSLOT)
+        *p += d;                        /* the line it waits for */
+    /* after line 255 the copper must wait for its end, after 199 is the end */
+    for (i = 0; i < 2; i++) {
+        l = 255 - LINE0 - old;
+        if (l >= 0 && l < PLINES) *(u32 *)(lines + l * LSLOT + LSLOT - 4) = i ? CWAIT_PAL : CMOVE(0x1fe, 0);
+        l = NLINES - 1 - old;
+        if (l >= 0 && l < PLINES) *(u32 *)(lines + l * LSLOT + LSLOT - 4) = i ? CEND : CMOVE(0x1fe, 0);
+        old = y;
     }
-    clear_lines(0, top);
-    clear_lines(top + PLINES, NLINES);
 }
 
 void part_main(void)
 {
-    u32 *c;
-    int i, k, ttptr = 0, oldtop = PTOP, first = 0, full = 2;
+    u32 *cop, *c, *hdr;
+    int i, x, ttptr = 0, half = 0, shown;
     u32 t0, ph = 0;
-    for (k = 0; k < 2; k++) {
-        cop[k] = k_alloc(32 * 4 + NLINES * LSLOT + 16);
-        c = cop[k];
-        *c++ = CMOVE(R_DIWSTRT, 0x2c81);
-        *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
-        *c++ = CMOVE(R_DDFSTRT, 0x0038);
-        *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-        *c++ = CMOVE(R_BPLCON0, 0x0200);
-        hdrcol[k] = c;
-        *c++ = CMOVE(R_COLOR00, 0xfff);
-        *c++ = CWAIT(LINE0 - 1, 0x07);
-        lines[k] = (u8 *)c;
-        for (i = 0; i < NLINES; i++) {
-            int x;
-            *c++ = CWAIT((LINE0 + i) & 0xff, HPOS + (i & 1) * 2);
-            for (x = 0; x < 40; x++)
-                *c++ = CMOVE(R_COLOR00, 0xfff);
-            *c++ = CMOVE(R_COLOR00, 0xfff);         /* border colour */
-            *c++ = (LINE0 + i == 255) ? CWAIT_PAL : CMOVE(0x1fe, 0);
-        }
-        *c++ = CEND;
+    u16 bg = 0xfff;                     /* palette colour 0: around the plasma */
+    cop = c = k_alloc(16 * 4 + PLINES * LSLOT);
+    *c++ = CMOVE(R_BPLCON0, 0x0200);
+    hdr = c;
+    *c++ = CMOVE(R_COLOR00, bg);
+    /* (the lines are moved while it waits here) */
+    *c++ = CWAIT(LINE0 + PTOP - 1, 0x06);
+    lines = (u8 *)c;
+    for (i = 0; i < PLINES; i++) {
+        *c++ = CWAIT((LINE0 + NLINES + i) & 0xff, HPOS + (i & 1) * 2);
+        for (x = 0; x < 41; x++)        /* (the last: around the plasma) */
+            *c++ = CMOVE(R_COLOR00, bg);
+        *c++ = CMOVE(0x1fe, 0);
     }
+    *c++ = CEND;
+    place(shown = top);
     for (i = 0; i < 4; i++) {
         ik[i] = inittable[0][4 + i];
         il[i] = inittable[0][i];
     }
     /* the zoomer ended on white */
-    for (i = 0; i < 257; i++)
-        coltab[i] = 0x777, coltab2[i] = 0x888;
-    k_set_copper(cop[0]);
-    back = 1;
+    fadesrc = plzpal;
+    fadeneg = 1;
+    set_colours();
+    k_set_copper(cop);
+    k_waitvbl();
+#ifndef CUBE_ONLY
+    tex1 = k_alloc(XROWS1 * STRIDE1);
+    tex2 = k_alloc(XROWS2 * STRIDE2);
+    plz_tex1(tex1, wave, off1, STRIDE1, XROWS1 / 16);
+    plz_tex2(tex2, wave, off2, STRIDE2, XROWS2 / 16);
+#endif
     while (!k_exit() && k_mus_plus() < 0 && !k_mus_after(62, 0))
         k_waitvbl();
     k_mus_frame = 0;
     /* first palette: from white (the 6 bit wrap of the original) */
-    memset(fade, 0, sizeof(fade));
-    fadesrc = plzpal;
-    fadeneg = 1;
     cop_drop = 128;
     curpal = 1;
     t0 = k_frames;
     for (;;) {
-        u32 now;
+        u32 now, f = k_frames;
 #ifdef CUBE_ONLY
         break;                          /* test builds: XDEFS=CUBE_ONLY */
 #endif
         if (k_exit()) break;
         if (k_mus_frame > timetable[ttptr]) {
-            memset(fade, 0, sizeof(fade));
-            fadesrc = plzpal + 768 * curpal++;
-            fadeneg = 0;
             cop_drop = 1;
             ttptr++;
             for (i = 0; i < 4; i++) {
@@ -216,40 +214,42 @@ void part_main(void)
                 ik[i] = inittable[ttptr][4 + i];
             }
         }
-        if (curpal == 5 && cop_drop > 64) break;
         /* advance the 70 Hz copper routine */
-        now = (k_frames - t0) * 7 / 5;
+        now = (f - t0) * 7 / 5;
         while (ph < now) {
             tick70();
             ph++;
         }
+        if (curpal == 5) break;
+        if (top != shown)
+            place(shown = top);
         if (newpal) {
-            set_coltab();
             newpal = 0;
-            full = 1;                   /* no stripes of old and new colours */
-            if (coltab[0] + coltab2[0] != bg)
-                set_bg(coltab[0] + coltab2[0]);
+            set_colours();
+            if (colk[0] + coll[0] != bg) {
+                u8 *p = lines + 41 * 4 + 2;
+                bg = colk[0] + coll[0];
+                *hdr = CMOVE(R_COLOR00, bg);
+                for (i = 0; i < PLINES; i++, p += LSLOT)
+                    *(u16 *)p = bg;
+            }
         }
-        if (top > oldtop)
-            clear_lines(oldtop, top);
-        if (top < oldtop)
-            clear_lines(PTOP + PLINES, NLINES);
-        if (top != oldtop)
-            full = 2;                   /* the whole picture into both lists */
-        if (full) {
-            full--;
-            draw(back, 0, 1);
-            k_set_copper(cop[back]);
-            back ^= 1;
-        } else {
-            draw(back ^ 1, first, 2);
-            first ^= 1;
-        }
-        oldtop = top;
-        k_waitvbl();
+        draw(half);
+        half ^= 1;
+        /* (a late half is no reason to wait for another frame) */
+        if (k_frames == f || shown != PTOP)
+            k_waitvbl();
+#ifdef FPSSTAT
+        else
+            k_stat(1);
+#endif
     }
-    set_bg(0);
-    clear_lines(0, NLINES);
+    k_set_copper(k_empty_copper);
     k_waitvbl();
+#ifndef CUBE_ONLY
+    k_free(tex1);
+    k_free(tex2);
+#endif
+    k_free(cop);
     cube_main();
 }
