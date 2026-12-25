@@ -11,7 +11,7 @@ c = open(os.path.join(R, 'HILLBACK.CLX'), 'rb').read()
 pal = [tuple(c[10 + i * 3:13 + i * 3]) for i in range(256)]
 pix = c[778:778 + 64000]
 rows = [pix[y * 320:(y + 1) * 320] for y in range(200)]
-idx, q = gfxconv.picture(rows, pal, 320, 200, 16)
+idx, q = gfxconv.picture(rows, pal, 320, 200, 16, fixed=((0, 0, 0),))       # (the border)
 order = sorted(range(16), key=lambda i: sum(q[i]))
 remap = {o: n for n, o in enumerate(order)}
 q = [q[o] for o in order]

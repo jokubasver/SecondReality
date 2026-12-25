@@ -119,9 +119,10 @@ def asm_db(path):
     return out
 
 
-def picture(rows, pal6, out_w, out_h, ncolors, dither=True, crop=None):
+def picture(rows, pal6, out_w, out_h, ncolors, dither=True, crop=None, fixed=()):
     """Indexed picture with a 6 bit palette -> (index rows, 8 bit palette).
-    Scales with area averaging (e.g. 320x400 -> 320x200)."""
+    Scales with area averaging (e.g. 320x400 -> 320x200).  fixed: colours
+    that have to be in the palette."""
     h = len(rows)
     w = len(rows[0])
     pal8 = [tuple(min(255, v * 255 // 63) for v in c) for c in pal6]
@@ -134,7 +135,7 @@ def picture(rows, pal6, out_w, out_h, ncolors, dither=True, crop=None):
     if not dither:
         return quantize(im, ncolors, dither=False)
     import numpy as np, quant
-    _, idx, pal = quant.picture(np.array(im, float), ncolors)
+    _, idx, pal = quant.picture(np.array(im, float), ncolors, fixed)
     return idx.tolist(), [tuple(int(v) for v in c) for c in pal]
 
 
