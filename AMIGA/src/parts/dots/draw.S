@@ -1,179 +1,260 @@
-| MINVBALL: project and draw the balls and their shadows.
+| MINVBALL: move the balls, project and draw them and their shadows.
 |
-| void dots_draw(const s16 *dots, const s16 *end, int sin98, int cos98,
-|                const s16 *dtab, const u32 *pat, u8 *const *row, u8 *buf)
-|   dots: x, y, z, yadd per ball.  buf: interleaved planes, 42 bytes per
-|   plane row, 210 per row; row: address of each row in it.
-|   sin98, cos98: rotation * 9/8 (the aspect of the original's 320x200),
-|   so the depth is scaled as well: d = bp * 9/8.
-|   dtab: 4 words per d / 8: 2^22 / bp; dots_code[] entry of the depth
-|   shade (dots_code[0] when the shadow is off the screen: no ball);
-|   shadow row * 210 - 32768; 0.
-|   pat: 16 longs each for the ball's narrow rows (.XX.), the wide row
-|   (XXXX) and the shadow (XX.), by x & 15; pat points at the second
-|   table.
-| Planes 1-4 hold the colour code of the depth shade, plane 0 the ball
-| centres and the shadows.
+| void dots_run(struct ball *b, const struct dots *t, u8 *buf, int rot, int n,
+|               int gravity, int gravd)
+|   struct ball { const u32 *turn; u16 angle; s16 yadd, y; }
+|     turn: this distance from the middle in the table of dots_turn();
+|     angle: 4 * (0..511)
+|     y, yadd: height and speed, or a pointer s16 *path
+|   n: 70 Hz phases to move on, or 0: the height is path[gravity] (time)
+|   buf: ROWS rows of four interleaved planes, 42 bytes each: plane 0 has the
+|   ball centres and the shadows, planes 1-3 the code of the depth's shade
+|
+| struct dots (all offsets are for buf + 32768):
+|   s16 row[768]        offset of row -512..255 (100 = the middle); those off
+|                       the screen: an extra row nobody sees
+|   x[321], 16 bytes    2 * word; 0: the ball's 4 dots are in one word:
+|                       shadow, rows 1 and 3 (.XX.), row 2 (XXXX) as words;
+|                       or 1024: the same as longs.  x[320] = no ball: 0s
+|   depth[600], 8 bytes 2^22 / depth, offset of the shadow's row, 128 * code
 
-ROW = 210
+ROW = 168
 PLN = 42
+FLOOR = 8105
+ROW0 = 512 * 2				| in struct dots
+X = 768 * 2
+DEPTH = X + 321 * 16
+COUNT = 512
 
 	.text
-	.globl	dots_draw, dots_code
-dots_draw:
+	.globl	dots_run
+dots_run:
 	movem.l	d2-d7/a2-a6,-(sp)
 	move.l	48(sp),a1
 	move.l	52(sp),a0
-	move.l	56(sp),d6
+	move.l	56(sp),a6
 	move.l	60(sp),d7
-	move.l	64(sp),a2
-	move.l	68(sp),a4
-	move.l	72(sp),a5
-	move.l	76(sp),a6
+	move.l	64(sp),d0		| n
+	move.l	68(sp),d6
+	lea	X(a0),a4
+	lea	DEPTH(a0),a5
+	lea	ROW0(a0),a0
 	add.l	#32768,a6
-.Lloop:
-	movem.w	(a1)+,d0-d3		| x, y, z, (yadd)
-	move.w	d2,d3
-	muls	d7,d3			| z * cos
-	move.w	d0,d4
-	muls	d6,d4			| x * sin
-	sub.l	d4,d3
-	swap	d3
-	add.w	#9000*9/8,d3		| d
-	and.w	#0xfff8,d3
-	muls	d7,d0			| x * cos
-	muls	d6,d2			| z * sin
-	add.l	d2,d0
-	add.l	d0,d0
-	swap	d0
-	lea	0(a2,d3.w),a3
-	move.w	(a3)+,d3		| 2^22 / bp
-	muls	d3,d0
-	add.l	d0,d0
-	swap	d0
-	add.w	#160,d0			| X
-	cmp.w	#316,d0
-	bhi	.Lnext
-	move.w	(a3)+,d2		| routine of the shade
-	move.w	d0,d4
-	add.w	d4,d4
-	add.w	d4,d4
-	and.w	#60,d4			| pattern offset
-	lsr.w	#3,d0
-	and.w	#0xfffe,d0		| word offset
-	| shadow
-	move.w	(a3),a3
-	add.l	a6,a3
-	add.w	d0,a3
-	muls	d3,d1			| y * 2^22 / bp
-	move.l	64(a4,d4.w),d5
-	or.l	d5,(a3)
-	| ball
-	swap	d1
-	add.w	#100,d1
-	cmp.w	#199,d1
-	bhi	.Lnext
-	add.w	d1,d1
-	add.w	d1,d1
-	move.l	0(a5,d1.w),a3
-	add.w	d0,a3
-	move.l	0(a4,d4.w),d3
-	move.l	-64(a4,d4.w),d5
-	jmp	.Lcode(pc,d2.w)
+	lea	COUNT*10(a1),a2
+	move.l	a2,-(sp)
+	add.w	d6,d6
+	subq.w	#1,d0
+	move.w	d0,-(sp)		| 0(sp): n - 1, 2(sp): end,
+	bmi	.Lloopt			| 80(sp): gravd (word)
+	asr.w	#1,d6
+	subq.w	#1,d0
+	beq	.Lloop2
+	subq.w	#1,d0
+	beq	.Lloop3
+	subq.w	#1,d0
+	beq	.Lloop4
+	bra	.Lloop0
+GRAVD = 80
 
-	| one routine per colour code: the three rows in its planes
-.Lcode:
-	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-.Lc\c:	or.l	d5,ROW(a3)
-	.irp	p,1,2,3,4
-	.if	(\c>>(\p-1))&1
-	or.l	d5,PLN*\p(a3)
-	or.l	d3,ROW+PLN*\p(a3)
-	or.l	d5,2*ROW+PLN*\p(a3)
+	.macro	OR s, code
+	.if	\code
+	or.\s	d4,ROW(a2)
+	.irp	p,1,2,3
+	.if	(\code>>(\p-1))&1
+	or.\s	d4,PLN*\p(a2)
+	or.\s	d5,ROW+PLN*\p(a2)
+	or.\s	d4,2*ROW+PLN*\p(a2)
 	.endif
 	.endr
-	cmp.l	a0,a1
-	bne	.Lloop
-	movem.l	(sp)+,d2-d7/a2-a6
-	rts
+	.endif
+	.endm
+
+	.macro	BALLS n
+.Lloop\n:
+	move.l	(a1)+,a3
+	move.w	(a1)+,d0
+	add.w	d7,d0
+	and.w	#0x7fc,d0
+	move.l	0(a3,d0.w),d1		| depth record, column record
+	.ifc	\n,t
+	move.l	(a1)+,a2
+	move.w	0(a2,d6.w),d3
+	.else
+	move.w	(a1)+,d2
+	move.w	(a1)+,d3
+	.if	\n
+	.rept	\n
+	add.w	d6,d2
+	add.w	d2,d3
 	.endr
-
-.Lnext:	cmp.l	a0,a1
-	bne	.Lloop
-	movem.l	(sp)+,d2-d7/a2-a6
-	rts
-
+	| (the path between bounces is convex: when the last step is above the
+	| floor, all were)
+	cmp.w	#FLOOR,d3
+	bge	.Lbounce\n
+	.else
+	bra	.Lbounce\n
+	.endif
+.Lback\n:
+	movem.w	d2-d3,-4(a1)
+	.endif
+	lea	0(a4,d1.w),a2
+	swap	d1
+	lea	0(a5,d1.w),a3
+	muls	(a3)+,d3
+	swap	d3
+	add.w	d3,d3
+	move.w	0(a0,d3.w),d3
+	move.w	(a2)+,d0
+	add.w	d0,d3			| the ball
+	add.w	(a3)+,d0		| its shadow
+	move.w	(a2)+,d1
+	add.w	(a3),d1
+	jmp	.Lcode\n(pc,d1.w)
 	.balign	2
-dots_code:
-	.word	.Lnext-.Lcode
-	.irp	c,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-	.word	.Lc\c-.Lcode
+.Lcode\n:
+	.irp	c,0,1,2,3,4,5,6,7
+	.org	.Lcode\n+128*\c
+	move.w	(a2)+,d4
+	or.w	d4,0(a6,d0.w)
+	move.w	(a2)+,d4
+	move.w	(a2),d5
+	lea	0(a6,d3.w),a2
+	OR	w,\c
+	cmp.l	2(sp),a1
+	bne	.Lloop\n
+	bra	.Lend
 	.endr
-	.balign	4
+	.irp	c,0,1,2,3,4,5,6,7
+	.org	.Lcode\n+1024+128*\c
+	move.l	(a2)+,d4
+	or.l	d4,0(a6,d0.w)
+	move.l	(a2)+,d4
+	move.l	(a2),d5
+	lea	0(a6,d3.w),a2
+	OR	l,\c
+	cmp.l	2(sp),a1
+	bne	.Lloop\n
+	bra	.Lend
+	.endr
 
-| void dots_phys(s16 *dots, int count, const u8 *spawn, int n, int gravity, int gravd)
-|   gravity and floor bounces for n 70 Hz phases; a ball dropped in phase
-|   spawn[b] (1..n) gets n + 1 - spawn[b] steps, the others n
-	.globl	dots_phys
-dots_phys:
-	movem.l	d2-d7/a2-a4,-(sp)
-	move.l	40(sp),a0		| dots
-	move.l	44(sp),d7		| count
-	move.l	48(sp),a1		| spawn
-	move.l	52(sp),d6		| n
-	move.l	56(sp),d4		| gravity
-	move.l	60(sp),d5		| gravd
-	subq.w	#1,d7
-	bmi	9f
-	move.w	#8105,a2
-	move.w	d4,d0
-	muls	d6,d0
-	move.w	d0,a3			| yadd grows by g * n
-	move.w	d6,d1
-	addq.w	#1,d1
-	muls	d1,d0
-	asr.l	#1,d0
-	move.w	d0,a4			| y by yadd * n + g * n * (n + 1) / 2
-	| The path between bounces is convex: when the last step is above
-	| the floor, all were, and the sums are exact.
-1:	move.b	(a1)+,d3
-	bne.s	2f
-	cmp.w	#16,d6
-	bhi.s	7f
-	move.w	6(a0),d0
-	move.w	d0,d1
-	muls	d6,d1
-	add.w	2(a0),d1
-	add.w	a4,d1
-	cmp.w	a2,d1
-	bge.s	7f
-	add.w	a3,d0
-	move.w	d1,2(a0)
-	move.w	d0,6(a0)
-	addq.l	#8,a0
-	dbf	d7,1b
-	bra.s	9f
+	.ifnc	\n,t
+.Lbounce\n:
+	move.w	-4(a1),d2
+	move.w	-2(a1),d3
+	move.w	(sp),d4
+1:	add.w	d6,d2
+	add.w	d2,d3
+	cmp.w	#FLOOR,d3
+	blt.s	2f
+	neg.w	d2			| yadd = (s16)(-yadd * gravd) >> 4
+	muls	GRAVD(sp),d2
+	asr.w	#4,d2
+	add.w	d2,d3
+2:	dbra	d4,1b
+	bra	.Lback\n
+	.endif
+	.endm
 
-7:	moveq	#1,d3			| step by step
-2:	and.w	#0xff,d3
-	neg.w	d3
-	add.w	d6,d3			| n + 1 - spawn steps, less one for dbf
-	bmi.s	5f
-	move.w	2(a0),d1		| y
-	move.w	6(a0),d0		| yadd
-3:	add.w	d4,d0
-	add.w	d0,d1
-	cmp.w	a2,d1
-	bge.s	6f
-4:	dbf	d3,3b
-	move.w	d1,2(a0)
-	move.w	d0,6(a0)
-5:	addq.l	#8,a0
-	dbf	d7,1b
-9:	movem.l	(sp)+,d2-d7/a2-a4
+	BALLS	t
+	BALLS	2
+	BALLS	3
+	BALLS	4
+	BALLS	0
+
+.Lend:	addq.l	#6,sp
+	movem.l	(sp)+,d2-d7/a2-a6
 	rts
-6:	neg.w	d0			| bounce: yadd = (s16)(-yadd * gravd) >> 4
-	muls	d5,d0
-	asr.w	#4,d0
-	add.w	d0,d1
-	bra.s	4b
+
+| void dots_path(s16 *path, int n, int y, int yadd, int gravity, int gravd)
+|   the heights of a ball for n phases
+	.globl	dots_path
+dots_path:
+	movem.l	d2-d5,-(sp)
+	move.l	20(sp),a0
+	movem.l	24(sp),d0-d4
+	subq.w	#1,d0
+1:	add.w	d3,d2
+	add.w	d2,d1
+	cmp.w	#FLOOR,d1
+	blt.s	2f
+	neg.w	d2
+	muls	d4,d2
+	asr.w	#4,d2
+	add.w	d2,d1
+2:	move.w	d1,(a0)+
+	dbra	d0,1b
+	movem.l	(sp)+,d2-d5
+	rts
+
+| void dots_turn(u32 *to, int down, int s, int c, int first, int n, int step,
+|                const s16 *inv)
+|   n distances first, first + step .. at one angle (s, c: sine and cosine
+|   * 16384), and the same mirrored:
+|   to[0], to[512] ..: depth / 32 * 8 << 16 | column * 16; to[down] ..: the
+|   mirrored one.  inv[depth / 32]: 81 * 65536 / depth
+	.globl	dots_turn
+dots_turn:
+	movem.l	d2-d7/a2-a4,-(sp)
+	move.l	40(sp),a0
+	move.l	44(sp),d0
+	add.l	d0,d0
+	add.l	d0,d0
+	lea	0(a0,d0.l),a1
+	move.l	68(sp),a2
+	move.w	66(sp),d0
+	bsr.s	.Lscale
+	move.l	d5,a3			| per step
+	move.l	d6,a4
+	move.w	58(sp),d0
+	bsr.s	.Lscale
+	add.l	#10125<<16,d6
+	move.l	60(sp),d7
+	subq.w	#1,d7
+1:	move.l	d6,d0
+	swap	d0			| depth
+	lsr.w	#5,d0
+	add.w	d0,d0
+	move.w	0(a2,d0.w),d1
+	add.w	d0,d0
+	add.w	d0,d0			| its record
+	move.l	d5,d2
+	swap	d2
+	muls	d1,d2
+	add.l	#0x8000,d2
+	swap	d2			| column from the middle
+	asl.w	#4,d2
+	move.w	#160*16,d3
+	move.w	d3,d4
+	add.w	d2,d3
+	sub.w	d2,d4
+	cmp.w	#316*16,d3
+	bls.s	2f
+	move.w	#320*16,d3
+2:	cmp.w	#316*16,d4
+	bls.s	3f
+	move.w	#320*16,d4
+3:	move.w	d0,(a0)+
+	move.w	d3,(a0)
+	move.w	d0,(a1)+
+	move.w	d4,(a1)
+	lea	2046(a0),a0
+	lea	2046(a1),a1
+	add.l	a3,d5
+	add.l	a4,d6
+	dbra	d7,1b
+	movem.l	(sp)+,d2-d7/a2-a4
+	rts
+
+	| d5, d6 = across and away * 65536 at distance d0 (* 9 / 32 for the
+	| depth)
+.Lscale:
+	move.w	50+4(sp),d5
+	move.w	54+4(sp),d6
+	muls	d0,d5
+	muls	d0,d6
+	add.l	d5,d5
+	add.l	d5,d5
+	move.l	d6,d1
+	asr.l	#3,d1
+	add.l	d1,d6
+	rts
