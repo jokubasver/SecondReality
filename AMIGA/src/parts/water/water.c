@@ -14,12 +14,45 @@
 #define PL 8000
 #define LINE0 0x48
 
-void ray_draw(const u16 *map, const u8 *newm, const u8 *oldm, u8 *screen);
+struct run { const u16 *map; const u8 *now, *old; u16 n; };
+void ray_draw(const struct run *r, u8 *screen);
 
 static u8 *scr[2];                  /* double buffered */
 static u32 *cop[2];
 static u16 *colp[2];
 static u8 full[96];
+
+/* draws the maps with the sword at scroll position p into a buffer that
+ * shows it at position q <= p: only the columns it covers in either */
+static void draw(u8 *screen, int p, int q)
+{
+    static const u16 *const maps[3] = { wmap1, wmap2, wmap3 };
+    static const u16 *const index[3] = { wix1, wix2, wix3 };
+    static struct run runs[3 * 34 + 1];
+    struct run *r = runs;
+    const u8 *row = swmask;
+    int y, m;
+    for (y = 0; y < 34; y++, row += FW) {
+        int a = swext[y * 2] - p, b = swext[y * 2 + 1] - q;
+        if (a < 0) a = 0;
+        if (b > 157) b = 157;
+        if (a > b) continue;
+        a = (y * 21 + (a >> 3)) * 2;
+        b = (y * 21 + (b >> 3) + 1) * 2;
+        for (m = 0; m < 3; m++) {
+            const u16 *ix = index[m];
+            int n = ix[b + 1] - ix[a + 1];
+            if (!n) continue;
+            r->map = maps[m] + ix[a];
+            r->now = row + p;
+            r->old = row + q;
+            r->n = n;
+            r++;
+        }
+    }
+    r->n = 0;
+    ray_draw(runs, screen);
+}
 
 /* level 0..64 of the final palette */
 static void set_pal(int l)
@@ -35,10 +68,9 @@ static void set_pal(int l)
 
 void part_main(void)
 {
-    static const u16 *const maps[3] = { wmap1, wmap2, wmap3 };
-    int last[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } };
+    int last[2] = { 0, 0 };
     u32 *c, t0;
-    int i, m, b, co, f, fp = 0, fadeout = -1, scp = 0;
+    int i, b, co, f, fp = 0, fadeout = -1, scp = 0;
     /* background colours 0-15, the sword's own colours 16-31 */
     for (i = 0; i < 48; i++) {
         full[i] = bgpal[i];
@@ -104,12 +136,10 @@ void part_main(void)
          * drawn at the same scroll position into the hidden buffer, then
          * it is shown (drawn one per frame at moving positions they
          * interleave into stripes) */
-        scp = f / 3;
-        if (scp > FW - 159) scp = FW - 159;
-        for (m = 0; m < 3; m++) {
-            ray_draw(maps[m], swmask + scp + 1, swmask + last[b][m] + 1, scr[b]);
-            last[b][m] = scp;
-        }
+        scp = f / 3 + 1;
+        if (scp > FW - 158) scp = FW - 158;
+        draw(scr[b], scp, last[b]);
+        last[b] = scp;
         k_set_copper(cop[b]);
         b ^= 1;
         k_waitvbl();
