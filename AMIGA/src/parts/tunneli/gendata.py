@@ -23,11 +23,31 @@ for r in used:
 s = open(os.path.join(gfxconv.ROOT, 'TUNNELI/SINIT.DAT'), 'rb').read()
 sinit = struct.unpack('<4097h', s[:4097 * 2])
 cosit = struct.unpack('<2049h', s[4097 * 2:4097 * 2 + 2049 * 2])
+# The path: ring n is made in step n (one per 70 Hz frame) and moves on one
+# slot per step from 99 to 0; slot i after step n is entry n + i.
+VEKE = 1060
+path = [0] * 3 * 100
+for f in range(VEKE + 1):
+    c = 0 if f >= VEKE - 102 else 4 if (f + 1) & 15 > 7 else 2
+    path += [cosit[f & 2047] - sinit[(f * 3) & 4095] - cosit[f & 2047], sinit[(f * 2) & 4095] - cosit[f & 2047], c]
+path += [0] * 3 * 100
+# Shades (0..15) for the three planes.  Most rings use one plane, which is
+# half the work; where rings cross, the planes add up to a lighter shade.
+# The last rings are as good as black (below 5 of the VGA's 63).
+CODES = [(3.6, 1), (6.5, 2), (9.4, 4), (11.6, 5), (99, 6)]
+mask = []
+for x in range(80, 3, -1):
+    k = (x * 10 + 6) // 13                  # round(x / 1.3)
+    for g in (1, 0.75):
+        v = (64 - k) / 63 * 15 * g
+        mask.append(0 if k == 4 or v < 1.1 else 2 * next(c for top, c in CODES if v <= top))
 H = gfxconv.Header('tunneli_data.h')
 H.define('CIRCLES', len(used))
+H.define('VEKE', VEKE)
 H.array('px', px, 's16')
 H.array('pv', pv, 'u8')
-H.array('circle', [used.index(r) if r in used else 0 for r in size], 'u8')
-H.array('sinit', sinit, 's16')
-H.array('cosit', cosit, 's16')
+H.array('circle', [used.index(size[x]) for x in range(80, 3, -1)], 'u8')
+H.array('shade', mask, 'u8')
+H.array('greys', [0, 2, 5, 5, 8, 10, 13, 14], 'u8')
+H.array('path', path, 's16')
 H.write(out)

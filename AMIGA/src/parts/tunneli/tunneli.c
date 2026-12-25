@@ -3,41 +3,46 @@
  * 77 rings of 64 dots move towards the viewer along a wavy path; the
  * brightness falls off with depth and the rings alternate between two
  * brightness groups.
+ *
+ * Amiga version: that is up to 4500 dots in a frame, so there is code made
+ * for each size of ring and each position in a byte: a bset per dot (see
+ * plot.S).  The planes have room above and below the screen, so the dots
+ * there need no checks.
  */
 #include "kernel.h"
 #include "tunneli_data.h"
 
 #define H 200
-#define PL 8000
+#define ABOVE 116                   /* rows the rings reach over the top .. */
+#define BELOW 49                    /* .. and the bottom */
+#define PLANE ((ABOVE + H) * 40)    /* from plane to plane (plot.S) */
+#define BUFSZ (3 * PLANE + BELOW * 40)
 #define LINE0 0x48
-#define VEKE 1060
-
 #define PAIRS 33                    /* dots of a ring: pairs above each other */
+#define CODE (33 * 8 + 4)           /* code for a ring at one x & 7 */
+#define SLOTS 77
 
-/* p: bit number and the offsets of both dots for each pair */
-void tun_ring(const u16 *p, int n, u8 *plane, int off, int mask);
+struct slot { u8 *code; s16 left, right; const s16 *xs; u16 mask[2]; };
+void tun_draw(const s16 *ring, const struct slot *s, int n, const s16 *mid, u8 *buf, const s16 *mul40);
+void tun_code(u8 *code, const s16 *xs, const u8 *v);
 
-struct ring { s16 x, y; u8 c; };
-static struct ring putki[101];
+static struct slot slot[SLOTS];     /* from far to near */
+static s16 mul40[2 * 256];
 static u8 *buf[3];                  /* triple: the blitter clears one */
 static u32 *cop[3];
-static u16 (*tab)[8][PAIRS][3];     /* per circle and x & 7: see tun_ring */
 
-static void build_tab(void)
+static u32 clear_at;                /* the next plane to clear .. */
+static volatile int clear_n;        /* .. and how many */
+
+/* clears the planes one after the other (blitter interrupt) */
+static void clear_next(void)
 {
-    const s16 *x = px;
-    const u8 *v = pv;
-    int c, i, s;
-    for (c = 0; c < CIRCLES; c++, x += PAIRS, v += PAIRS)
-        for (s = 0; s < 8; s++) {
-            u16 *t = tab[c][s][0];
-            for (i = 0; i < PAIRS; i++) {
-                int X = x[i] + s, o = (X >> 3) + 100 * 40, y = v[i] * 40;
-                *t++ = ~X & 7;
-                *t++ = o - y;
-                *t++ = o + y;
-            }
-        }
+    if (!clear_n || (DMACONR & 0x4000))
+        return;
+    clear_n--;
+    BLTDPT = clear_at;
+    clear_at += PLANE;
+    BLTSIZE = H << 6 | 20;
 }
 
 static void build_copper(int b)
@@ -53,20 +58,15 @@ static void build_copper(int b)
     *c++ = CMOVE(R_BPLCON1, 0);
     *c++ = CMOVE(R_BPLCON2, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
-    /* colour index: group bit 3, brightness 1..7 */
-    for (i = 0; i < 16; i++) {
-        int v = i & 7, l = v * 63 / 7, r;
-        if (i & 8) l = l * 3 / 4;
-        r = l >> 2;
-        *c++ = CMOVE(R_COLOR00 + i * 2, (r << 8) | (r << 4) | r);
-    }
-    for (i = 0; i < 4; i++) {
-        u32 a = (u32)buf[b] + i * PL;
+    for (i = 0; i < 8; i++)
+        *c++ = CMOVE(R_COLOR00 + i * 2, greys[i] * 0x111);
+    for (i = 0; i < 3; i++) {
+        u32 a = (u32)buf[b] + i * PLANE + ABOVE * 40;
         *c++ = CMOVE(R_BPL1PTH + i * 4, a >> 16);
         *c++ = CMOVE(R_BPL1PTH + i * 4 + 2, a & 0xffff);
     }
     *c++ = CWAIT(LINE0, 0x07);
-    *c++ = CMOVE(R_BPLCON0, 0x4200);
+    *c++ = CMOVE(R_BPLCON0, 0x3200);
     *c++ = CWAIT_PAL;
     *c++ = CWAIT((LINE0 + H) & 0xff, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
@@ -75,68 +75,60 @@ static void build_copper(int b)
 
 void part_main(void)
 {
-    int x, cur = 0, frame = 0, sx = 0, sy = 0, quit = 0;
-    u32 last;
-    for (x = 0; x < 3; x++) {
-        buf[x] = k_alloc(PL * 4);
-        cop[x] = k_alloc(64 * 4);
-        memset(buf[x], 0, PL * 4);
-        build_copper(x);
+    int i, cur = 0;
+    u32 start;
+    u8 *code = k_alloc(CIRCLES * 8 * CODE);
+    for (i = 0; i < CIRCLES; i++)
+        tun_code(code + i * 8 * CODE, px + i * PAIRS, pv + i * PAIRS);
+    for (i = 0; i < SLOTS; i++) {
+        struct slot *s = &slot[i];
+        s->code = code + circle[i] * 8 * CODE;
+        s->xs = px + circle[i] * PAIRS;
+        s->left = -s->xs[0];
+        s->right = 319 - s->xs[PAIRS - 1];
+        s->mask[0] = shade[i * 2];
+        s->mask[1] = shade[i * 2 + 1];
     }
-    tab = k_alloc_fast(CIRCLES * sizeof(*tab));
-    build_tab();
-    memset(putki, 0, sizeof(putki));
+    for (i = -256; i < 256; i++)
+        mul40[256 + i] = i * 40;
+    for (i = 0; i < 3; i++) {
+        buf[i] = k_alloc(BUFSZ);
+        cop[i] = k_alloc(32 * 4);
+        build_copper(i);
+    }
+    k_blit_hook = clear_next;
+    INTREQ = INTF_BLIT;
+    INTENA = INTF_SETCLR | INTF_BLIT;
     k_set_copper(cop[0]);
-    last = k_frames;
-    while (!quit && !k_exit()) {
-        int steps;
-        u8 *b;
-        /* draw into the buffer the blitter cleared meanwhile, start
+    start = k_frames;
+    for (;;) {
+        /* one ring per 70 Hz frame */
+        int n = (k_frames - start) * 7 / 5;
+        const s16 *p;
+        if (n > VEKE || k_exit())
+            break;
+        /* draw into the buffer the blitter cleared meanwhile, then start
          * clearing the one shown until now */
         cur = cur == 2 ? 0 : cur + 1;
-        b = buf[cur];
-        k_wait_blitter();
-        for (x = 80; x >= 4; x--) {
-            int bx = putki[x].x - putki[5].x;
-            int by = putki[x].y - putki[5].y;
-            int k = (x * 10 + 6) / 13;          /* round(x / 1.3) */
-            int c = putki[x].c, idx, r = circle[x], n = PAIRS, a = 0;
-            const s16 *xs = px + r * PAIRS;
-            if (!c || k == 4)
-                continue;
-            /* brightness 64-k (0..63) to 1..7 */
-            idx = ((64 - k) * 7 + 32) / 64;
-            if (idx < 1) idx = 1;
-            if (idx > 7) idx = 7;
-            if (c == 128) idx |= 8;
-            /* the pairs are sorted by x: leave out those beside the screen */
-            while (n && xs[n - 1] + bx > 319) n--;
-            while (a < n && xs[a] + bx < 0) a++;
-            if (a == n)
-                continue;
-            /* (the radius is the middle pair's v) */
-            if (by + 100 - pv[r * PAIRS + PAIRS / 2] >= 0 && by + 100 + pv[r * PAIRS + PAIRS / 2] <= 199)
-                idx |= 16;                  /* no clipping */
-            tun_ring(tab[r][bx & 7][a], n - a, b, by * 40 + (bx >> 3), idx);
-        }
+        p = path + n * 3;
+        tun_draw(p + 80 * 3, slot, SLOTS, p + 5 * 3, buf[cur] + (ABOVE + 100) * 40, mul40 + 256);
         k_set_copper(cop[cur]);
         k_waitvbl();
+        while (clear_n)                 /* (long done) */
+            ;
         k_wait_blitter();
-        k_blit_clear(buf[cur ? cur - 1 : 2], 0, 20, 4 * H);   /* 4 planes = 800 rows */
-        /* advance the tunnel one ring per 70 Hz frame */
-        steps = (k_frames - last) * 7 / 5 - frame;     /* last = start */
-        while (steps-- > 0) {
-            putki[100].x = cosit[sy & 2047] - sinit[(sy * 3) & 4095] - cosit[sx & 2047];
-            putki[100].y = sinit[(sx * 2) & 4095] - cosit[sx & 2047];
-            memmove(&putki[0], &putki[1], sizeof(struct ring) * 100);
-            sy++;
-            sx++;
-            putki[99].c = (sy & 15) > 7 ? 128 : 64;
-            if (frame >= VEKE - 102) putki[99].c = 0;
-            if (frame == VEKE) { quit = 1; break; }
-            frame++;
-        }
+        clear_at = (u32)buf[cur ? cur - 1 : 2] + ABOVE * 40;
+        clear_n = 3;
+        BLTCON0 = 0x0100;
+        BLTCON1 = 0;
+        BLTDMOD = 0;
+        clear_next();
     }
+    while (clear_n)
+        ;
+    INTENA = INTF_BLIT;
+    k_blit_hook = 0;
+    k_wait_blitter();
     k_set_copper(k_empty_copper);
     k_waitvbl();
 }

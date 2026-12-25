@@ -128,7 +128,12 @@ static u32 last_wait;
 static void trim_check(void);
 
 #ifdef FPSSTAT
+/* the log: words at 0x100 (vectors nobody uses): entries, then for every
+ * FPSN pictures the time (frames), the part and the frames they took, and
+ * the lines (313 per frame) on average until the part waited */
+#define FPSLOG ((volatile u16 *)0x100)
 /* a picture took d fields */
+static u32 busy;
 void k_stat(int d)
 {
     /* per part: waits that came 2+ frames after the last one (high
@@ -136,15 +141,24 @@ void k_stat(int d)
     extern u32 k_memstat[32];
     extern int k_memstat_part;
     if (d >= 2 && d < 100) k_memstat[k_memstat_part & 31] += 0x10000 + d;
-#ifdef DEBUG_OVERLAY
     {
-        /* live: waits and frames in the last FPSN waits */
-        extern volatile u32 k_dbg_val;
-        static u32 nw, fr, sw;
+        static u16 nw, fr, sw, at;
         nw++; fr += d; if (d >= 2) sw++;
-        if (nw >= FPSN) { k_dbg_val = (sw << 16) | fr; nw = fr = sw = 0; }
-    }
+        if (nw >= FPSN) {
+#ifdef DEBUG
+            extern volatile u32 k_dbg_val;
+            k_dbg_val = ((u32)sw << 16) | fr;
 #endif
+            if (at < 375) {
+                FPSLOG[2 + at++] = k_frames;
+                FPSLOG[2 + at++] = k_memstat_part << 11 | (fr > 2047 ? 2047 : fr);
+                FPSLOG[2 + at++] = busy / FPSN;
+                FPSLOG[0] = at / 3;
+            }
+            nw = fr = sw = 0;
+            busy = 0;
+        }
+    }
 }
 #endif
 
@@ -152,6 +166,9 @@ int k_waitvbl(void)
 {
     u32 f = k_frames;
     int d;
+#ifdef FPSSTAT
+    busy += (f - last_wait) * 313 + ((*(volatile u32 *)0xdff004 >> 8) & 0x1ff);
+#endif
     trim_check();
     while (k_frames == f)
         ;
