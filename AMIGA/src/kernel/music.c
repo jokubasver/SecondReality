@@ -3,8 +3,12 @@
  *
  * The stream (built by tools/s3m2paula.py + tools/mkstream.py) contains one
  * record per music tick.  Ticks are driven by CIA-B timer A at the module's
- * exact tempo; CIA-B timer B is used one-shot for the classic two-phase
- * DMA restart after a sample trigger.
+ * exact tempo.  Records are read one tick ahead, which leaves the CPU a
+ * tick to write the voices it adds (mixer.c); what a record means for the
+ * hardware is kept in struct due until its tick comes:
+ *   phase 0  the channels that get a new sample are switched off
+ *   phase 1  (0.7 ms later, CIA-B timer B) periods, volumes, DMA on
+ *   phase 2  (0.7 ms later) the loops
  */
 #include "kernel_int.h"
 #include "files.h"
@@ -18,8 +22,8 @@ struct stream_hdr {
     u32 magic;             /* 'SRSM' */
     u16 nchunks;
     u16 maxchunk;
-    u16 mixmask;           /* Paula channels used as software mixers */
-    u16 mixper;            /* their Paula period */
+    u16 allmix;            /* 1: all 8 voices, most of them mixed */
+    u16 unused;
     u32 chunk[1];          /* nchunks + 1 offsets, relative to header */
 };
 
@@ -62,29 +66,28 @@ static int cur_chunk, cur_buf;
 static volatile int need_chunk = -1;   /* chunk to decode into the other buffer */
 static volatile int ready_chunk = -1;  /* chunk that is decoded in the other buffer */
 static int skip;
-static u16 dmamask;
-static int dmaphase;
-static u32 loop_lc[4];
-static u16 loop_len[4];
-static u8 chvol[4];
-static u16 per[4];
+static u32 clocks;              /* Paula clocks per tick */
+
+static struct due {
+    u8 any, off, trig;          /* channel masks */
+    u8 setper, setvol;
+    u8 mark, order, row, plus;
+    u16 len[4], looplen[4];
+    u32 lc[4], loop[4];
+    u16 per[4];
+    u8 vol[4];
+} dues[2], *due = dues, *act;   /* due: next tick, act: this one */
+static u8 dmaphase;
+static u8 chvol[4];             /* as set, without the master volume */
+static u16 per[4];              /* as read */
 static u8 cur_master = 64;
 static volatile int fade_speed, fade_acc;
-
-/* the mixer rate: as the stream says, but 8287 Hz on machines that get the
- * 8 voice stream without being fast enough for 16574 Hz */
-static u16 mix_period(void)
-{
-    extern int k_music8;
-    if (stream->mixmask == 15 && k_music8 == 1 && stream->mixper < 428)
-        return 428;
-    return stream->mixper;
-}
 
 static inline u8 *chunkbuf(int i) { return (u8 *)(CHUNK_BUF + i * CHUNK_SIZE); }
 
 static void set_tempo(u16 v)
 {
+    clocks = ((u32)v + 1) * 5;  /* (the timer counts to 0) */
     CIAB_TALO = v & 0xff;
     CIAB_TAHI = v >> 8;
 }
@@ -106,12 +109,14 @@ void k_music_init(void)
 static void silence(void)
 {
     int i;
-    k_mix_stop_all();
+    dmaphase = 0;
+    k_mix_reset();
     DMACON = DMAF_AUD0 | DMAF_AUD1 | DMAF_AUD2 | DMAF_AUD3;
     for (i = 0; i < 4; i++) {
         AUDVOL(i) = 0;
         chvol[i] = 0;
     }
+    memset(dues, 0, sizeof(dues));
 }
 
 void k_music_stop(void)
@@ -138,8 +143,6 @@ void k_music_start(const void *bank, const void *str)
     ready_chunk = -1;
     need_chunk = stream->nchunks > 1 ? 1 : -1;
     skip = 0;
-    dmamask = 0;
-    dmaphase = 0;
     k_mus_order = k_mus_row = 0;
     k_mus_plusflags = 0;
     k_mus_frame = 0;
@@ -152,22 +155,20 @@ void k_music_start(const void *bank, const void *str)
          * reads its samples (and volume table) from a fast RAM copy; on an
          * accelerator chip RAM is behind the slow 7 MHz bus */
         u8 *pool = k_fast_pool();
-        extern void k_mix_fast(u8 *pool);
         k_mix_fast(0);
-        if (pool && stream->mixmask == 15) {
+        if (pool && stream->allmix) {
             u32 end = 4, i;
             for (i = 0; i < n; i++) {
                 u32 e = bank_tab[i].off + (u32)bank_tab[i].len * 2;
                 if (e > end) end = e;
             }
-            if (0x2400 + end <= FASTPOOL) {
-                memcpy(pool + 0x2400, bank_pcm, end);
-                mix_pcm = pool + 0x2400;
+            if (0x2600 + end <= FASTPOOL) {
+                memcpy(pool + 0x2600, bank_pcm, end);
+                mix_pcm = pool + 0x2600;
                 k_mix_fast(pool);
             }
         }
     }
-    k_mix_start(stream->mixmask, mix_period(), 64);
     playing = 1;
 }
 
@@ -195,88 +196,81 @@ void k_music_slow(void)
 
 static inline u16 rd16(const u8 *p) { return (p[0] << 8) | p[1]; }
 
-static u16 mper[8];
+static u16 mstep[8];
 
-/* one voice of a record: Paula channel 0-3, or mixed voice 4-7 */
-static void voice_event(int ch)
+/* a voice of a ring */
+static void ring_event(int v)
 {
     u8 cf = *sp++;
-    if (ch >= 4) {
-        int v = ch - 4;
-        if (cf & 1) {
-            const struct smp *s = &bank_tab[sp[0]];
-            u16 offw = rd16(sp + 1);
-            sp += 3;
-            k_mix_trigger(v, mix_pcm + s->off, (u32)s->len * 2, (u32)s->lb * 2,
-                          (u32)s->ll * 2, (u32)offw * 2);
-        }
-        if (cf & 2) {
-            mper[v] += (s8)*sp++;
-            k_mix_period(v, mper[v]);
-        }
-        if (cf & 4) {
-            mper[v] = rd16(sp);
-            sp += 2;
-            k_mix_period(v, mper[v]);
-        }
-        if (cf & 8)
-            k_mix_volume(v, *sp++);
-        if (cf & 16)
-            k_mix_stop(v);
-        return;
+    if (cf & 1) {
+        const struct smp *s = &bank_tab[sp[0]];
+        k_mix_trigger(v, mix_pcm + s->off, (u32)s->len * 2, (u32)s->lb * 2,
+                      (u32)s->ll * 2, (u32)rd16(sp + 1) * 2);
+        sp += 3;
     }
+    if (cf & 2)
+        k_mix_step(v, mstep[v] += (s8)*sp++);
+    if (cf & 4) {
+        k_mix_step(v, mstep[v] = rd16(sp));
+        sp += 2;
+    }
+    if (cf & 8)
+        k_mix_volume(v, *sp++);
+    if (cf & 16)
+        k_mix_stop(v);
+}
+
+static void channel_event(int ch)
+{
+    struct due *d = due;
+    u8 cf = *sp++, bit = 1 << ch;
     if (cf & 1) {
         const struct smp *s = &bank_tab[sp[0]];
         u16 offw = rd16(sp + 1);
         const u8 *base = bank_pcm + s->off;
         sp += 3;
-        DMACON = 1 << ch;
-        AUDLC(ch) = (u32)(base + offw * 2);
-        AUDLEN(ch) = s->len > offw ? s->len - offw : 1;
-        if (s->ll) {
-            loop_lc[ch] = (u32)(base + s->lb * 2);
-            loop_len[ch] = s->ll;
-        } else {
-            loop_lc[ch] = (u32)bank_pcm;   /* 4 zero bytes */
-            loop_len[ch] = 1;
-        }
-        dmamask |= 1 << ch;
+        if (k_ring_on(ch)) k_ring_stop(ch);
+        d->lc[ch] = (u32)(base + (u32)offw * 2);
+        d->len[ch] = s->len > offw ? s->len - offw : 1;
+        d->loop[ch] = s->ll ? (u32)(base + (u32)s->lb * 2) : (u32)bank_pcm;   /* 4 zero bytes */
+        d->looplen[ch] = s->ll ? s->ll : 1;
+        d->off |= bit;
+        d->trig |= bit;
     }
     if (cf & 2) {
         per[ch] += (s8)*sp++;
-        AUDPER(ch) = per[ch];
+        d->setper |= bit;
     }
     if (cf & 4) {
         per[ch] = rd16(sp);
         sp += 2;
-        AUDPER(ch) = per[ch];
+        d->setper |= bit;
     }
+    d->per[ch] = per[ch];
     if (cf & 8) {
-        chvol[ch] = *sp++;
-        AUDVOL(ch) = (chvol[ch] * cur_master) >> 6;
+        d->vol[ch] = *sp++;
+        d->setvol |= bit;
     }
     if (cf & 16) {
-        DMACON = 1 << ch;
-        AUDVOL(ch) = 0;
-        chvol[ch] = 0;
+        if (k_ring_on(ch)) k_ring_stop(ch);
+        d->off |= bit;
     }
+    if (cf & 32) {
+        k_ring_stop(ch);               /* (voices of a ring before this one) */
+        d->lc[ch] = (u32)k_ring_start(ch, &d->len[ch]);
+        d->loop[ch] = RING_BUF + ch * RING_SIZE;
+        d->looplen[ch] = RING_SIZE / 2;
+        d->off |= bit;
+        d->trig |= bit;
+    }
+    d->any = 1;
 }
 
-void k_music_tick(void)
+/* reads the next tick into due */
+static void read_tick(void)
 {
     u8 f;
     int ch;
-    if (!playing)
-        return;
-    k_mus_frame++;
-    abs_tick++;
-    if (cur_master != k_mus_volume) {
-        cur_master = k_mus_volume;
-        for (ch = 0; ch < 4; ch++)
-            if (!(k_mix_mask & (1 << ch)))
-                AUDVOL(ch) = (chvol[ch] * cur_master) >> 6;
-        k_mix_master(cur_master);
-    }
     if (skip) {
         skip--;
         return;
@@ -309,18 +303,76 @@ again:
         return;
     }
     if (f & 0x20) {
+        /* (the timer takes it at the start of the tick it is for) */
         set_tempo(rd16(sp));
         sp += 2;
     }
     if (f & 0x10) {
-        k_mus_order = sp[0];
-        k_mus_row = sp[1];
-        k_mus_plusflags = sp[2];
-        rowhist[rowpos].o = sp[0];
-        rowhist[rowpos].r = sp[1];
+        due->mark = 1;
+        due->order = sp[0];
+        due->row = sp[1];
+        due->plus = sp[2];
+        sp += 3;
+    }
+    if (f & 1) {
+        u8 mask = *sp++;
+        for (ch = 0; ch < 4; ch++)
+            if (mask & (1 << ch))
+                channel_event(ch);
+    }
+    if (f & 2) {
+        u8 mask = *sp++;
+        for (ch = 0; ch < 8; ch++)
+            if (mask & (1 << ch))
+                ring_event(ch);
+    }
+}
+
+static void timer_b(void)
+{
+    CIAB_TBLO = 0xf4;
+    CIAB_TBHI = 0x01;
+    CIAB_CRB = 0x19;                   /* one-shot, force load, start */
+}
+
+void k_music_tick(void)
+{
+    struct due *d;
+    int ch;
+    if (!playing)
+        return;
+    k_mus_frame++;
+    abs_tick++;
+    if (cur_master != k_mus_volume) {
+        cur_master = k_mus_volume;
+        for (ch = 0; ch < 4; ch++)
+            AUDVOL(ch) = (chvol[ch] * cur_master) >> 6;
+    }
+    if (dmaphase) {
+        /* (the last tick's phases were held up: do them now) */
+        k_music_dma();
+        if (dmaphase) k_music_dma();
+    }
+    act = d = due;
+    due = d == dues ? dues + 1 : dues;
+    if (d->any) {
+        if (d->off) DMACON = d->off;
+        dmaphase = 1;
+        timer_b();
+        for (ch = 0; ch < 4; ch++)
+            if (d->trig & (1 << ch)) {
+                AUDLC(ch) = d->lc[ch];
+                AUDLEN(ch) = d->len[ch];
+            }
+    }
+    if (d->mark) {
+        k_mus_order = d->order;
+        k_mus_row = d->row;
+        k_mus_plusflags = d->plus;
+        rowhist[rowpos].o = d->order;
+        rowhist[rowpos].r = d->row;
         rowhist[rowpos].t = abs_tick;
         rowpos++;
-        sp += 3;
 #if defined(DEBUG_OVERLAY) && !defined(FPSSTAT) && !defined(V3PROF) && !defined(MUSSTALL)
         {
             extern volatile u32 k_dbg_val;
@@ -328,46 +380,41 @@ again:
         }
 #endif
     }
-    if (f & 1) {
-        u16 mask;
-        int nv = 8;
-        if (stream->mixmask == 15) {
-            /* all 4 channels mix: 8 voices, ids 4-11 */
-            mask = rd16(sp);
-            sp += 2;
-            nv = 12;
-        } else
-            mask = *sp++;
-        for (ch = 0; ch < nv; ch++) {
-            if (mask & (1 << ch))
-                voice_event(ch);
-        }
-    }
-    if (dmamask && !dmaphase) {
-        dmaphase = 1;
-        CIAB_TBLO = 0xf4;
-        CIAB_TBHI = 0x01;
-        CIAB_CRB = 0x19;               /* one-shot, force load, start */
-    }
+    due->any = due->off = due->trig = due->setper = due->setvol = due->mark = 0;
+    read_tick();
+    k_ring_tick(clocks, per);
 }
 
 void k_music_dma(void)
 {
+    struct due *d = act;
     int ch;
     if (dmaphase == 1) {
-        DMACON = DMAF_SETCLR | dmamask;
-        dmaphase = 2;
-        CIAB_TBLO = 0xf4;
-        CIAB_TBHI = 0x01;
-        CIAB_CRB = 0x19;
-    } else if (dmaphase == 2) {
         for (ch = 0; ch < 4; ch++) {
-            if (dmamask & (1 << ch)) {
-                AUDLC(ch) = loop_lc[ch];
-                AUDLEN(ch) = loop_len[ch];
+            u8 bit = 1 << ch;
+            if (d->setper & bit)
+                AUDPER(ch) = d->per[ch];
+            if (d->off & ~d->trig & bit) {
+                AUDVOL(ch) = 0;
+                chvol[ch] = 0;
+            }
+            if (d->setvol & bit) {
+                chvol[ch] = d->vol[ch];
+                AUDVOL(ch) = (chvol[ch] * cur_master) >> 6;
             }
         }
-        dmamask = 0;
+        if (d->trig) {
+            DMACON = DMAF_SETCLR | d->trig;
+            dmaphase = 2;
+            timer_b();
+        } else
+            dmaphase = 0;
+    } else if (dmaphase == 2) {
+        for (ch = 0; ch < 4; ch++)
+            if (d->trig & (1 << ch)) {
+                AUDLC(ch) = d->loop[ch];
+                AUDLEN(ch) = d->looplen[ch];
+            }
         dmaphase = 0;
     }
 }
@@ -375,18 +422,33 @@ void k_music_dma(void)
 /* Testing aid: runs the stream silently until the given order is reached. */
 void k_music_skip_to(int order)
 {
-    u16 dma = 0;
-    (void)dma;
+    u8 v[4], r = 0;
+    int c;
     while (playing && k_mus_order < order) {
-        int need = need_chunk;
-        if (need >= 0)
+        if (need_chunk >= 0)
             k_music_slow();
         k_music_tick();
-        if (dmaphase) { dmaphase = 0; dmamask = 0; }
+        if (dmaphase) k_music_dma();
+        dmaphase = 0;
+    }
+    /* notes that began before stay silent; the rings go on */
+    for (c = 0; c < 4; c++) {
+        v[c] = chvol[c];
+        if (k_ring_on(c)) r |= 1 << c;
     }
     silence();
-    if (stream)
-        k_mix_start(stream->mixmask, mix_period(), cur_master);
+    for (c = 0; c < 4; c++) {
+        AUDPER(c) = per[c];
+        AUDVOL(c) = chvol[c] = v[c];
+        if (r & (1 << c)) {
+            due->lc[c] = (u32)k_ring_start(c, &due->len[c]);
+            due->loop[c] = RING_BUF + c * RING_SIZE;
+            due->looplen[c] = RING_SIZE / 2;
+            due->off |= 1 << c;
+            due->trig |= 1 << c;
+            due->any = 1;
+        }
+    }
 }
 
 /* nonzero once the music is at or past order o, row r: marker waits use

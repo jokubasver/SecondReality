@@ -82,14 +82,13 @@ def build_music():
         out = os.path.join(B, 'music', name)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         deps = [os.path.join(ROOT, s3m), os.path.join(ROOT, 'tools/s3m2paula.py'),
-                os.path.join(ROOT, 'tools/opt_alloc.py'), os.path.join(ROOT, 'tools/valloc.c'), os.path.join(ROOT, 'tools/manifest.py')]
-        deps += [os.path.join(ROOT, o) for o in opts if o.endswith('.json')]
+                os.path.join(ROOT, 'tools/opt_alloc.py'), os.path.join(ROOT, 'tools/ringmix.py'), os.path.join(ROOT, 'tools/valloc.c'), os.path.join(ROOT, 'tools/manifest.py')]
         if newer(out + '.smp', deps):
             for f in glob.glob(out + '*'):
                 os.remove(f)
             jobs.append([sys.executable, os.path.join(ROOT, 'tools/s3m2paula.py'), os.path.join(ROOT, s3m),
                  out, '--orders', orders, '--budget', str(budget)] +
-                [os.path.join(ROOT, o) if o.endswith('.json') else o for o in opts])
+                opts)
     parallel(run, jobs)
     for name, s3m, orders, budget, opts in MUSIC:
         out = os.path.join(B, 'music', name)

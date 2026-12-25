@@ -29,15 +29,27 @@ u8 k_msg[4][64];
 struct dir_entry k_dir[DIR_MAX] __attribute__((section(".data.dir"))) = { { 0xee } };
 
 /* ------------------------------------------------------------- interrupts */
-static volatile int slow_busy;
+static volatile int slow_busy, slow_wanted;
 
 void *k_whd_resload __attribute__((section(".data"))) = 0;
 u8 k_whd_quitkey __attribute__((section(".data"))) = 0;
 void k_whd_quit(void);
 
+/* the low priority work of the vertical blank: everything interrupts it */
+static void slow(void)
+{
+    slow_busy = 1;
+    k_set_ipl(1);
+    k_music_slow();
+    k_loader_step();
+    slow_busy = 0;
+}
+
 void k_level2(void)
 {
     u8 icr = CIAA_ICR;
+    INTREQ = INTF_PORTS;
+    INTREQ = INTF_PORTS;
     if ((icr & 8) && k_whd_resload) {
         /* keyboard: acknowledge, quit to WHDLoad on the quit key */
         u8 k = ~CIAA_SDR;
@@ -51,8 +63,13 @@ void k_level2(void)
         if (k == k_whd_quitkey)
             k_whd_quit();
     }
-    INTREQ = INTF_PORTS;
-    INTREQ = INTF_PORTS;
+    k_mix_run();
+    if (slow_wanted && !slow_busy) {
+        /* the vertical blank came while this was mixing */
+        slow_wanted = 0;
+        slow();
+        k_set_ipl(2);
+    }
 }
 
 void k_level3(void)
@@ -83,13 +100,11 @@ void k_level3(void)
             k_debug_status(k_frames, k_loader_debug(), k_dbg_phase, k_dbg_val);
         }
 #endif
-        if (!slow_busy) {
-            slow_busy = 1;
-            k_set_ipl(2);              /* let music, copper and VBL preempt */
-            k_music_slow();
-            k_loader_step();
+        if (k_mixing) {
+            slow_wanted = 1;           /* (would hold the mixer up: after it) */
+        } else if (!slow_busy) {
+            slow();
             k_set_ipl(3);
-            slow_busy = 0;
         }
     }
 }
@@ -148,7 +163,16 @@ void k_stat(int d)
             if (at < 375) {
                 FPSLOG[2 + at++] = k_frames;
                 FPSLOG[2 + at++] = k_memstat_part << 11 | (fr > 2047 ? 2047 : fr);
+#ifdef MIXSTAT
+                {   /* raster lines spent mixing per frame, instead */
+                    extern volatile u32 k_mix_lines;
+                    static u32 ml, mf;
+                    FPSLOG[2 + at++] = (k_mix_lines - ml) / (k_frames - mf);
+                    ml = k_mix_lines; mf = k_frames;
+                }
+#else
                 FPSLOG[2 + at++] = busy / FPSN;
+#endif
                 FPSLOG[0] = at / 3;
             }
             nw = fr = sw = 0;
@@ -282,6 +306,18 @@ void k_wait_blitter(void)
             ;
         DMACON = DMAF_BLITHOG;
     }
+}
+
+/* The request can come a little before the busy flag goes off: a fast CPU
+ * gets here in between.  Still busy after that, the request was an old one
+ * (of a blit the CPU did itself) and the blitter works on the next blit. */
+int k_blit_ended(void)
+{
+    int i;
+    for (i = 0; i < 12; i++)
+        if (!(DMACONR & DMAF_BLTDONE))
+            return 1;
+    return 0;
 }
 
 /* ---------------------------------------------------------------- memory */
@@ -484,6 +520,15 @@ u32 k_file_size(int id) { return k_dir[id].size; }
  * 3 waiting for the next part to be unpacked */
 static struct { int id; int state; u8 *buf; volatile int done; } pre[MAXPRE];
 
+/* WHDLoad: a file stored uncompressed can be read where it is, in the disk
+ * images in expansion memory (0: it has to be loaded) */
+const u8 *k_file_in_ram(int id)
+{
+    extern u8 *k_ramdisk;
+    const struct dir_entry *d = &k_dir[id];
+    return k_ramdisk && (d->flags & 1) ? k_ramdisk + (u32)(d->disk - 1) * 901120 + d->offset : 0;
+}
+
 /* Starts pending preloads for which there is memory now (in order). */
 static void preload_kick(void)
 {
@@ -521,6 +566,7 @@ void k_preload(int id)
 void k_preload_after(int id)
 {
     int i;
+    if (k_file_in_ram(id)) return;
     for (i = 0; i < MAXPRE; i++) {
         if (pre[i].state == 0) {
             pre[i].id = id;
@@ -764,9 +810,11 @@ void k_music_play(int slot, int stream_id)
     k_music_stop();
     if (music_stream)
         k_free(music_stream);
-    music_stream = k_load_ex(stream_id, 0, MEM_KEEP);
+    music_stream = NULL;
+    if (!k_file_in_ram(stream_id))
+        music_stream = k_load_ex(stream_id, 0, MEM_KEEP);
     PHASE(0x60000000 | stream_id);
-    k_music_start(music_bank[slot], music_stream);
+    k_music_start(music_bank[slot], music_stream ? music_stream : k_file_in_ram(stream_id));
     PHASE(0x61000000 | stream_id);
 }
 
@@ -775,9 +823,9 @@ void demo_main(void);
 
 void k_check_chip(void);
 
-/* WHDLoad CUSTOM1 tooltype: 1 = all 8 music voices mixed by the CPU at
- * 16574 Hz, 2 = the same at 8287 Hz (slower accelerators); 0 or the
- * floppy version: 4 voices on Paula */
+/* WHDLoad CUSTOM1 tooltype: anything but 0 = the music with all 8 voices
+ * throughout (much more mixing); 0 or the floppy version: extra voices
+ * only where the picture leaves time for them */
 u32 k_whd_custom1 __attribute__((section(".data"))) = 0;   /* set before the bss is cleared */
 u32 k_whd_custom2 __attribute__((section(".data"))) = 0;   /* CUSTOM2: use fast memory for the effects */
 int k_music8;
@@ -794,8 +842,8 @@ void kmain(void)
     COPJMP1 = 0;
     DMACON = DMAF_SETCLR | DMAF_MASTER | DMAF_COPPER | DMAF_BLITTER | DMAF_RASTER;
     k_check_chip();
-    if (k_whd_resload && (k_whd_custom1 == 1 || k_whd_custom1 == 2))
-        k_music8 = k_whd_custom1 == 1 ? 2 : 1;
+    if (k_whd_resload && k_whd_custom1)
+        k_music8 = 1;
     {
         u8 *k_fast_pool(void);
         u8 *p = k_fast_pool();

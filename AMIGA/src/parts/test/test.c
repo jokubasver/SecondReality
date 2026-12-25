@@ -4,7 +4,11 @@
  *   line 2: mixer raster lines per second, music order and row */
 #include "kernel.h"
 
+#ifdef DEBUG
 extern volatile u32 k_mix_lines;
+#else
+#define k_mix_lines 0
+#endif
 
 void part_main(void)
 {

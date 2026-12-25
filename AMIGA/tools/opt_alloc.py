@@ -1,5 +1,5 @@
 """
-Best possible choice of 4 out of 8 voices for the whole song (see valloc.c).
+Best possible choice of the voices to play for the whole song (see valloc.c).
 
 A voice's worth depends on what else is playing: a note masked by louder
 ones in the same frequency range can go, a quiet one with a range of its own
@@ -27,10 +27,38 @@ def lib():
     return ctypes.CDLL(so)
 
 
+def render_ref(mod, ticks, chmap):
+    smps = {}
+    out = []
+    for mk, voices, tempo in ticks:
+        n = int(round(RATE / (tempo * 2 / 5.0)))
+        buf = np.zeros(n, np.float32)
+        for ch in chmap:
+            if ch is None:
+                continue
+            st = voices[ch]
+            if st is None:
+                continue
+            smp, pos, hz, vol, trig = st
+            s = mod.samples[smp - 1]
+            a = smps.get(smp)
+            if a is None:
+                a = smps[smp] = np.frombuffer(s.pcm, dtype=np.int8).astype(np.float32)
+            idx = pos + hz / RATE * np.arange(n)
+            if s.loop:
+                ll = s.loopend - s.loopbeg
+                idx = np.where(idx >= s.loopend, s.loopbeg + (idx - s.loopbeg) % ll, idx)
+            ok = idx < len(a) - 1
+            i0 = np.clip(idx.astype(np.int64), 0, len(a) - 2)
+            fr = idx - i0
+            sig = (a[i0] * (1 - fr) + a[i0 + 1] * fr) * ok
+            buf += sig * vol / 64.0
+        out.append(buf)
+    return np.concatenate(out) / 2.0      # 8 voices -> same scale as 4
+
+
 def band_energies(mod, ticks, chmap):
     """E[tick, voice, band]"""
-    import musdiff as MD
-    old, MD.RATE = MD.RATE, RATE
     N = 2048
     mel = np.linspace(2595 * np.log10(1 + 50 / 700), 2595 * np.log10(1 + 14000 / 700), NB + 1)
     edge = 700 * (10 ** (mel / 2595) - 1)
@@ -46,17 +74,17 @@ def band_energies(mod, ticks, chmap):
     for vi in range(8):
         if chmap[vi] is None:
             continue
-        x = MD.render_ref(mod, ticks, [chmap[vi]]).astype(np.float32)
+        x = render_ref(mod, ticks, [chmap[vi]]).astype(np.float32)
         x = np.concatenate([np.zeros(N // 2, np.float32), x, np.zeros(N, np.float32)])
         for i in range(0, len(ticks), 2000):
             fr = x[mid[i:i + 2000, None] + np.arange(N)] * win
             E[i:i + 2000, vi] = (np.abs(np.fft.rfft(fr, axis=1)) ** 2).astype(np.float32) @ W
-    MD.RATE = old
     return E
 
 
-def choose(mod, ticks, table, chmap, E=None, par=None, pairs=None):
-    """out[tick, voice]: 0 off, 1 left, 2 right"""
+def choose(mod, ticks, table, chmap, E=None, par=None, cap=None, xc=1.0):
+    """out[tick, voice]: 0 off, 1 left, 2 right.  cap[tick]: voices the CPU can
+    add to the 4 that Paula plays, xc: what each of them must be worth"""
     par = dict(dict(miss=MISS, cut=CUT, late=LATE, cross=CROSS, p=P), **(par or {}))
     if E is None:
         E = band_energies(mod, ticks, chmap)
@@ -88,38 +116,11 @@ def choose(mod, ticks, table, chmap, E=None, par=None, pairs=None):
     fl = lambda x: c(x, np.float32)
     args = [fl(E), fl(a * par['miss']), fl(a * par['cut']), fl(a * par['late'])]
     fc = ctypes.c_float
+    cap = c(np.zeros(nt) if cap is None else cap, np.uint8)
+    xc = fl(np.broadcast_to(xc, nt))
     r = lib().pick_voices(nt, NB, *[x.ctypes.data_as(fp) for x in args], c(trig).ctypes.data_as(up),
-                     None if pairs is None else c(pairs, np.uint16).ctypes.data_as(ctypes.POINTER(ctypes.c_ushort)),
+                     cap.ctypes.data_as(up), xc.ctypes.data_as(fp),
                      fc(NEAR), fc(FAR), fc(par['cross']), out.ctypes.data_as(up))
     if r:
         raise SystemExit('valloc failed')
     return out
-
-
-def allocate(mod, ticks, table, chmap, E=None, par=None):
-    out = choose(mod, ticks, table, chmap, E, par)
-    # voices to channels: a voice keeps its channel for as long as it is on
-    res_all = []
-    chan = [None] * 4
-    for t, (mk, voices, tempo) in enumerate(ticks):
-        for p in range(4):
-            v = chan[p]
-            if v is not None and out[t, v] != (1 if p in (0, 3) else 2):
-                chan[p] = None
-        started = set()
-        for v in range(8):
-            if out[t, v] and v not in chan:
-                free = [p for p in ((0, 3) if out[t, v] == 1 else (1, 2)) if chan[p] is None]
-                chan[free[0]] = v
-                started.add(v)
-        res = [None] * 8
-        for p in range(4):
-            v = chan[p]
-            if v is None:
-                continue
-            smp, pos, hz, vol, tr = voices[chmap[v]]
-            if v in started and tr is None:
-                tr = int(pos)
-            res[p] = (smp, pos, hz, vol, tr, v)
-        res_all.append((mk, res, tempo))
-    return res_all

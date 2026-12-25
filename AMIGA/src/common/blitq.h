@@ -58,8 +58,7 @@ static void bq_next(void)
 
 static void bq_done(void)
 {
-    /* (a late request of the last line must not start the next one) */
-    if (bq_busy && !bq_stalled && !(DMACONR & DMAF_BLTDONE))
+    if (bq_busy && !bq_stalled && k_blit_ended())
         bq_next();
 }
 
@@ -67,22 +66,22 @@ static void bq_vbl(void)
 {
     if (bq_late) {
         bq_late = 0;
-        return;
-    }
-    if (bq_shown == bq_set)
-        return;
+    } else if (bq_shown != bq_set) {
 #ifdef FPSSTAT
-    {
         static u32 last;
         k_stat(k_frames - last);
         last = k_frames;
-    }
 #endif
-    bq_shown = bq_set;
-    if (bq_stalled) {
-        bq_stalled = 0;
-        bq_next();
+        bq_shown = bq_set;
+        if (bq_stalled) {
+            bq_stalled = 0;
+            bq_next();
+            return;
+        }
     }
+    /* (should the end of a blit ever be missed) */
+    if (bq_busy && !bq_stalled && !(DMACONR & DMAF_BLTDONE) && !(INTREQR & INTF_BLIT))
+        bq_next();
 }
 
 static void bq_start(void)

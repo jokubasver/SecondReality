@@ -5,8 +5,10 @@ stream plus a set of resampled 8-bit samples.
 
 The S3M is emulated tick by tick (following the behaviour of Future Crew's
 STMIK 3.00 player).  The 8 virtual voices are then mapped onto Paula's 4
-hardware channels: the left voices onto channels 0/3 and the right voices onto
-1/2, choosing on every tick the two most audible voices per side.
+hardware channels, the left ones onto channels 0/3 and the right ones onto
+1/2: the choice that keeps the most of the original is searched for the song
+as a whole (opt_alloc.py).  Where the part on the screen leaves the CPU time
+for it, up to 4 more voices are mixed in (ringmix.py).
 
 Outputs:
   <out>.smp  sample bank (loaded into chip RAM)
@@ -20,7 +22,8 @@ PAULA_CLOCK = 3546895          # PAL
 CIA_CLOCK = 709379             # PAL E-clock
 MIN_PERIOD = 124
 GAIN_MAX = 2.0
-MIX_PERIOD = 428                # mixer channels: 8287 Hz
+PEAK = 76                      # samples: 4.5 dB below full scale, so that a second voice fits on top
+GAIN = 0.45                    # overall level, for the same reason
 NT = [1712, 1616, 1524, 1440, 1356, 1280, 1208, 1140, 1076, 1016, 960, 907]
 SINE = [0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253,
         255, 253, 250, 244, 235, 224, 212, 197, 180, 161, 141, 120, 97, 74, 49, 24]
@@ -451,8 +454,8 @@ def build_samples(mod, sims, budget, verbose=True):
         # note leaves room in the volume register; what is left is clipped
         peak = max(1.0, float(np.max(np.abs(y))) if len(y) else 1.0)
         medvol = float(np.median(vols.get(k, [64])))
-        g = min(127.0 / peak, GAIN_MAX, max(1.0, medvol / 16.0))
-        g = max(g, float(np.max(vols.get(k, [64]))) / 64.0)
+        g = min(PEAK / peak, GAIN_MAX, max(1.0, medvol / 16.0))
+        g = max(g, GAIN * float(np.max(vols.get(k, [64]))) / 64.0)
         y = np.clip(np.round(y * g), -128, 127).astype(np.int8)
         if len(y) < 2:
             y = np.zeros(2, dtype=np.int8)
@@ -466,194 +469,15 @@ def build_samples(mod, sims, budget, verbose=True):
     return bank, table
 
 
-# ---------------------------------------------------------------- allocation
-SIDES = [([0, 2, 4, 6], [0, 3]), ([1, 3, 5, 7], [1, 2])]
-
-
-def rms_at(mod, smp, pos, cache={}):
-    key = (id(mod), smp)
-    if key not in cache:
-        a = np.frombuffer(mod.samples[smp - 1].pcm, dtype=np.int8).astype(np.float64)
-        # windowed RMS envelope, 256 frame resolution
-        n = (len(a) + 255) // 256
-        env = np.array([np.sqrt(np.mean(a[i * 256:(i + 1) * 256] ** 2)) for i in range(n)])
-        cache[key] = env
-    env = cache[key]
-    i = int(pos) // 256
-    return env[min(i, len(env) - 1)] if len(env) else 0.0
-
-
-def allocate(mod, ticks, table, chmap):
-    """Returns per tick a list of 4 Paula channel states:
-       (sampleno, pos_frames_in_original, hz, vol, triggered_offset or None, virt)"""
-    assign = [None] * 4
-    out = []
-    for mk, voices, tempo in ticks:
-        res = [None] * 4
-        for virt_list, pch in SIDES:
-            cands = []
-            for vi in virt_list:
-                st = voices[chmap[vi]] if chmap[vi] is not None else None
-                if st is None or st[3] == 0 or st[0] not in table:
-                    continue
-                smp, pos, hz, vol, trig = st
-                score = vol * (rms_at(mod, smp, pos) + 4)
-                if trig is not None:
-                    score *= 2.5
-                if vi in assign:
-                    score *= 1.6
-                cands.append((score, vi))
-            cands.sort(reverse=True)
-            chosen = [vi for _, vi in cands[:2]]
-            newp = set()
-            for p in pch:
-                if assign[p] not in chosen:
-                    assign[p] = None
-            for vi in chosen:
-                if vi not in [assign[p] for p in pch]:
-                    p = [q for q in pch if assign[q] is None][0]
-                    assign[p] = vi
-                    newp.add(p)
-            for p in pch:
-                a = assign[p]
-                if a is None:
-                    continue
-                smp, pos, hz, vol, trig = voices[chmap[a]]
-                if p in newp and trig is None:
-                    trig = int(pos)
-                res[p] = (smp, pos, hz, vol, trig, a)
-        out.append((mk, res, tempo))
-    return out
-
-
-# ---------------------------------------------------------------- stream
-def alloc_all(ticks, chmap):
-    """All 8 voices, 2 per Paula channel mixed by the CPU (mixmask 15):
-    left voices on channels 0/3 (stream ids 4,5 / 10,11), right on 1/2
-    (6,7 / 8,9)."""
-    ids = {0: 4, 2: 5, 4: 10, 6: 11, 1: 6, 3: 7, 5: 8, 7: 9}
-    out = []
-    for mk, voices, tempo in ticks:
-        res = [None] * 12
-        for vi in range(8):
-            ch = chmap[vi]
-            st = voices[ch] if ch is not None else None
-            if st is not None and st[3] > 0:
-                res[ids[vi]] = (st[0], st[1], st[2], st[3], st[4], vi)
-        out.append((mk, res, tempo))
-    return out
-
-
-def encode_stream(alloc, table, mixmask=0):
-    """Returns a list of tick records (bytes).  Record format:
-         u8 ctl: 0x80 end of stream, 0x81 end of chunk, 0x40|n: n (1..63)
-                 ticks without any change; otherwise bit0 voice mask follows,
-                 bit4 row marker, bit5 tempo change
-         [bit5] u16 CIA timer value
-         [bit4] u8 order, u8 row, u8 plus
-         [bit0] u8 voice mask: bits 0-3 Paula channels played directly,
-                bits 4-7 voices mixed by the CPU (2 per mixer channel);
-                u16 when all 4 channels mix (bits 4-11: 8 voices)
-         per voice in the mask: u8 cflags:
-             bit0 trigger: u8 sample index, u16 offset in words
-             bit1 period delta: s8      bit2 period absolute: u16
-             bit3 volume: u8            bit4 stop (silence the voice)
-       Volumes: 0..64 Paula volume without mixer channels; with them, both
-       direct and mixed voices use 0..32 (a mixer channel adds 2 voices).
-    """
-    recs = []
-    idx = {k: i for i, k in enumerate(sorted(table))}
-    state = [dict(per=None, vol=None, on=False) for _ in range(12)]
-    vdiv = 2.0 if mixmask else 1.0
-    if mixmask and mixmask != 15:
-        # the mixer plays its voices 1-2 blocks (15-31 ms) late: send their
-        # events one tick early, in step with the direct voices (with all
-        # voices mixed they are all equally late; the shift would also lose
-        # notes that start on the first tick)
-        alloc = [(mk, list(res[:4]) + list((alloc[i + 1][1] if i + 1 < len(alloc) else [None] * len(res))[4:]), tempo)
-                 for i, (mk, res, tempo) in enumerate(alloc)]
-    cur_tempo = None
-    for mk, res, tempo in alloc:
-        ctl = 0
-        body = bytearray()
-        if tempo != cur_tempo:
-            ctl |= 0x20
-            cur_tempo = tempo
-            body += struct.pack('>H', int(round(CIA_CLOCK / (tempo * 2 / 5.0))))
-        if mk is not None:
-            ctl |= 0x10
-            body += bytes([mk[0], mk[1], mk[2]])
-        mask = 0
-        vb = bytearray()
-        for p in range(len(res)):
-            st = res[p]
-            cf = 0
-            cb = bytearray()
-            s = state[p]
-            if st is None:
-                if s['on']:
-                    cf |= 16
-                    s['on'] = False
-                    s['vol'] = None
-            else:
-                smp, pos, hz, vol, trig, virt = st
-                t = table[smp]
-                if trig is not None:
-                    offw = int(trig * t['r']) // 2
-                    if offw * 2 >= t['len'] - 2:
-                        offw = t['lb'] // 2 if t['ll'] else None
-                    if offw is not None:
-                        cf |= 1
-                        cb += struct.pack('>BH', idx[smp], offw)
-                        s['on'] = True
-                per = int(round(PAULA_CLOCK / (hz * t['r']))) if hz > 0 else 65535
-                per = max(MIN_PERIOD, min(65535, per))
-                if per != s['per']:
-                    if s['per'] is not None and -128 <= per - s['per'] <= 127:
-                        cf |= 2
-                        cb += struct.pack('>b', per - s['per'])
-                    else:
-                        cf |= 4
-                        cb += struct.pack('>H', per)
-                    s['per'] = per
-                vol = min(64, int(round(vol / t.get('g', 1.0) / vdiv)))
-                if vol != s['vol']:
-                    cf |= 8
-                    cb += bytes([vol])
-                    s['vol'] = vol
-            if cf:
-                mask |= 1 << p
-                vb += bytes([cf]) + cb
-        if mask:
-            ctl |= 1
-            body += (struct.pack('>H', mask) if len(res) > 8 else bytes([mask])) + vb
-        recs.append(bytes([ctl]) + body)
-    out = []
-    i = 0
-    while i < len(recs):
-        if recs[i] == b'\0':
-            n = 1
-            while i + n < len(recs) and recs[i + n] == b'\0' and n < 63:
-                n += 1
-            out.append(bytes([0x40 | n]))
-            i += n
-        else:
-            out.append(recs[i])
-            i += 1
-    out.append(bytes([0x80]))
-    return out
-
-
-def write_chunked(path, recs, chunk=4096, mixmask=0, mixper=MIX_PERIOD):
-    """Container: 'SRSM', u16 nchunks, u16 maxchunk, u16 mixer channel mask,
-    u16 mixer Paula period, u32 offsets[n+1] (from the file start), packed chunks.
+# ---------------------------------------------------------------- output
+def write_chunked(path, recs, chunk=4096, allmix=False):
+    """Container: 'SRSM', u16 nchunks, u16 maxchunk, u16 1 if most of it is mixed
+    by the CPU, u16 0, u32 offsets[n+1] (from the file start), packed chunks.
     Every chunk ends with 0x81 (continue in next chunk) except the last (0x80)."""
     import subprocess, tempfile, os
     chunks = []
     cur = bytearray()
     for r in recs:
-        if r == bytes([0x80]):
-            break
         if len(cur) + len(r) + 1 > chunk:
             chunks.append(bytes(cur) + b'\x81')
             cur = bytearray()
@@ -675,7 +499,7 @@ def write_chunked(path, recs, chunk=4096, mixmask=0, mixper=MIX_PERIOD):
     for p in packed:
         offs.append(o); o += len(p)
     offs.append(o)
-    data = b'SRSM' + struct.pack('>HHHH', len(chunks), max(map(len, chunks)), mixmask, mixper) + \
+    data = b'SRSM' + struct.pack('>HHHH', len(chunks), max(map(len, chunks)), allmix, 0) + \
         b''.join(struct.pack('>I', x) for x in offs) + b''.join(packed)
     open(path, 'wb').write(data)
     return len(data)
@@ -706,106 +530,9 @@ def trim_size(table, order):
     return hdr + ((end + 1) & ~1)
 
 
-def render_stream(path, alloc, table, bank, mixmask=0, rate=44100):
-    """Renders what the Amiga plays for an allocation: direct voices as Paula
-    plays them, mixed voices exactly as the kernel mixer computes them
-    (8 bit, nearest sample, (s * q) >> 6 volume, 2 voices summed per
-    mixer channel at the mixer rate), to a stereo WAV."""
+def write_wav(path, sides, rate=44100):
     import wave
-    smps = {k: np.frombuffer(bytes(bank[t['off']:t['off'] + t['len']]), dtype=np.int8).astype(np.int64)
-            for k, t in table.items()}
-    vdiv = 2.0 if mixmask else 1.0
-    mixch = [c for c in range(4) if mixmask & (1 << c)]
-    side = {0: 0, 1: 1, 2: 1, 3: 0}
-    st = {}                                  # voice id -> dict(smp, pos16, per, vol)
-    out = [[], []]
-    macc = 0                                 # mixer samples, fraction (x 428)
-    hacc = 0.0
-    for mk, res, tempo in alloc:
-        cia = int(round(CIA_CLOCK / (tempo * 2 / 5.0)))
-        tick_s = cia / CIA_CLOCK
-        n = int(round(rate * tick_s + hacc)); hacc += rate * tick_s - n
-        macc += 5 * cia
-        nm = macc // MIX_PERIOD; macc -= nm * MIX_PERIOD
-        buf = [np.zeros(n), np.zeros(n)]
-        for vid in range(len(res)):
-            r = res[vid]
-            if r is None:
-                st.pop(vid, None)
-                continue
-            smp, pos, hz, vol, trig, virt = r
-            t = table[smp]
-            per = max(MIN_PERIOD, min(65535, int(round(PAULA_CLOCK / (hz * t['r']))))) if hz > 0 else 65535
-            v = min(64, int(round(vol / t.get('g', 1.0) / vdiv)))
-            s0 = st.get(vid)
-            if trig is not None:
-                offw = int(trig * t['r']) // 2
-                if offw * 2 >= t['len'] - 2:
-                    offw = t['lb'] // 2 if t['ll'] else None
-                if offw is not None:
-                    s0 = st[vid] = dict(smp=smp, pos=offw * 2 << 16)
-            if s0 is None or s0['smp'] != smp:
-                continue
-            s0['per'] = per
-            s0['vol'] = v
-        # direct voices
-        for vid, s0 in list(st.items()):
-            if vid >= 4:
-                continue
-            t = table[s0['smp']]; a = smps[s0['smp']]
-            step = PAULA_CLOCK / s0['per'] / rate
-            idx = s0['pos'] / 65536.0 + step * np.arange(n)
-            if t['ll']:
-                lb, ll = t['lb'], t['ll']
-                idx = np.where(idx >= lb + ll, lb + (idx - lb) % ll, idx)
-                ok = np.ones(n, bool)
-            else:
-                ok = idx < len(a)
-            ii = np.clip(idx.astype(np.int64), 0, len(a) - 1)
-            buf[side[vid]] += np.where(ok, a[ii], 0) * s0['vol'] / 64.0
-            np_ = s0['pos'] / 65536.0 + step * n
-            if t['ll'] and np_ >= t['lb'] + t['ll']:
-                np_ = t['lb'] + (np_ - t['lb']) % t['ll']
-            s0['pos'] = int(np_ * 65536)
-            if not t['ll'] and np_ >= len(a):
-                del st[vid]
-        # mixed voices
-        for k, c in enumerate(mixch):
-            mix = np.zeros(nm, np.int64)
-            for vid in (4 + 2 * k, 5 + 2 * k):
-                s0 = st.get(vid)
-                if s0 is None:
-                    continue
-                t = table[s0['smp']]; a = smps[s0['smp']]
-                step = (MIX_PERIOD << 16) // s0['per']
-                pp = s0['pos'] + step * np.arange(nm, dtype=np.int64)
-                ip = pp >> 16
-                if t['ll']:
-                    lb, ll = t['lb'], t['ll']
-                    over = ip >= lb + ll
-                    ip = np.where(over, lb + (ip - lb) % ll, ip)
-                    ok = np.ones(nm, bool)
-                else:
-                    ok = ip < len(a)
-                ip = np.clip(ip, 0, len(a) - 1)
-                q = min(32, s0['vol'])
-                mix += np.where(ok, (a[ip] * q) >> 6, 0)
-                endp = s0['pos'] + step * nm
-                if t['ll'] and (endp >> 16) >= t['lb'] + t['ll']:
-                    e = (endp >> 16) - t['lb']
-                    endp = ((t['lb'] + e % t['ll']) << 16) | (endp & 0xffff)
-                s0['pos'] = endp
-                if not t['ll'] and (endp >> 16) >= len(a):
-                    del st[vid]
-            mix = ((mix + 128) & 255) - 128     # 8 bit wrap like the hardware
-            # hold each mixer sample until the next (Paula)
-            if nm:
-                ti = np.minimum((np.arange(n) * nm) // max(n, 1), nm - 1)
-                buf[side[c]] += mix[ti]
-        out[0].append(buf[0]); out[1].append(buf[1])
-    L = np.concatenate(out[0]); R = np.concatenate(out[1])
-    stv = np.stack([L, R], 1) / 256.0 * 0.84
-    pcm = np.clip(stv * 32767, -32768, 32767).astype('<i2')
+    pcm = np.clip(np.stack(sides, 1) / 128.0 * 0.8 * 32767, -32768, 32767).astype('<i2')
     w = wave.open(path, 'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(rate)
     w.writeframes(pcm.tobytes()); w.close()
 
@@ -851,11 +578,6 @@ def channel_map(mod):
     return chmap
 
 
-def set_mixper(p):
-    global MIX_PERIOD
-    MIX_PERIOD = p
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('s3m')
@@ -863,15 +585,13 @@ def main():
     ap.add_argument('--orders', default='0')
     ap.add_argument('--budget', type=int, default=240000)
     ap.add_argument('--wav', action='store_true')
-    ap.add_argument('--prio', help='note priorities from a reference arrangement (expert_prio.py)')
-    ap.add_argument('--old-alloc', action='store_true')
-    ap.add_argument('--mixmask', type=int, default=0, help='Paula channels used as CPU mixers (2 voices each)')
-    ap.add_argument('--mixper', type=int, default=MIX_PERIOD, help='mixer Paula period (rate)')
-    ap.add_argument('--all8', type=int, metavar='PERIOD',
-                    help='also write <out>8_<order>.str: all 8 voices mixed by the CPU at this Paula period')
+    ap.add_argument('--mix', default='', help='where the CPU adds voices: per start order (separated by /) '
+                    'a list of first-last order:voices:percent of the CPU')
+    ap.add_argument('--all8', action='store_true',
+                    help='also write <out>8_<order>.str with all 8 voices everywhere (accelerated machines)')
     ap.add_argument('--trim-order', type=int, help='write <out>.trim: bank size needed from this order on')
     a = ap.parse_args()
-    set_mixper(a.mixper)
+    import ringmix
     mod = S3M(a.s3m)
     alias_inverted(mod)
     chmap = channel_map(mod)
@@ -895,32 +615,18 @@ def main():
         ts = trim_size(table, a.trim_order)
         open(a.out + '.trim', 'w').write('%d %d\n' % (a.trim_order, ts))
         print('from order %d the bank needs %d bytes' % (a.trim_order, ts))
-    for so, (emu, ticks) in zip(starts, sims):
-        if a.mixmask == 15:
-            al = alloc_all(ticks, chmap)
-        elif a.old_alloc:
-            al = allocate(mod, ticks, table, chmap)
-        elif not a.mixmask and not a.prio:
-            import opt_alloc
-            al = opt_alloc.allocate(mod, ticks, table, chmap)
-        else:
-            import paula_alloc
-            al = paula_alloc.allocate(mod, ticks, table, chmap,
-                                      paula_alloc.load_prio(a.prio) if a.prio else None,
-                                      paula_alloc.slots_for(a.mixmask))
-        recs = encode_stream(al, table, a.mixmask)
-        st = write_chunked('%s_%d.str' % (a.out, so), recs, mixmask=a.mixmask, mixper=a.mixper)
-        print('stream from order %d: %d bytes raw, %d chunked+packed' % (so, sum(map(len, recs)), st))
-        if a.wav:
-            render_stream('%s_%d.wav' % (a.out, so), al, table, bank, a.mixmask)
-        if a.all8:
-            set_mixper(a.all8)
-            al8 = alloc_all(ticks, chmap)
-            st = write_chunked('%s8_%d.str' % (a.out, so), encode_stream(al8, table, 15), mixmask=15, mixper=a.all8)
-            print('8 voice stream from order %d: %d bytes' % (so, st))
+    mixes = (a.mix.split('/') + [''] * len(starts))[:len(starts)]
+    for so, (emu, ticks), mix in zip(starts, sims, mixes):
+        for name, spec, worth in [('', mix, 0.3)] + ([('8', '0-255:4:999', 0.0)] if a.all8 else []):
+            notes, rings = ringmix.arrange(mod, ticks, table, bank, chmap, spec, GAIN, worth)
+            recs = ringmix.encode(notes, rings, ticks, table)
+            st = write_chunked('%s%s_%d.str' % (a.out, name, so), recs, allmix=name == '8')
+            print('%sstream from order %d: %d bytes raw, %d chunked+packed' %
+                  ('8 voice ' if name else '', so, sum(map(len, recs)), st))
             if a.wav:
-                render_stream('%s8_%d.wav' % (a.out, so), al8, table, bank, 15)
-            set_mixper(a.mixper)
+                at = np.round(np.cumsum([0] + [44100 * 5 * (ringmix.latch(t[2]) + 1) / PAULA_CLOCK for t in ticks])).astype(int)
+                write_wav('%s%s_%d.wav' % (a.out, name, so),
+                          ringmix.render(notes, rings, ticks, table, bank, np.diff(at), 44100))
 
 
 if __name__ == '__main__':

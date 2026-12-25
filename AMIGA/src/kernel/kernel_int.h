@@ -11,7 +11,9 @@
 #define TRACK_BUF   0x0F400   /* 5632 bytes  */
 #define CHUNK_BUF   0x10A00   /* 2 x 4096    */
 #define CHUNK_SIZE  4096
-#define FREE_START  0x12A00
+#define RING_BUF    0x12A00   /* 4 x 1024: Paula plays what mixer.c writes here */
+#define RING_SIZE   1024
+#define FREE_START  0x13A00
 #define CHIP_END    0x100000
 
 #define DISK_ID(n) (0x53524400u | (n))   /* 'SRD' + disk number */
@@ -56,19 +58,23 @@ void k_music_fade(int speed);
 
 /* software mixer */
 void k_mix_init(void);
-void k_mix_start(u16 mask, u16 period, u8 master);
-void k_mix_stop_all(void);
-void k_mix_master(u8 master);
+void k_mix_reset(void);
+void k_mix_fast(u8 *pool);
 void k_mix_trigger(int v, const u8 *smp, u32 lenb, u32 lbb, u32 llb, u32 offb);
-void k_mix_period(int v, u16 per);
-void k_mix_volume(int v, u8 vol);
+void k_mix_step(int v, u16 step);
+void k_mix_volume(int v, u8 q);
 void k_mix_stop(int v);
-extern u16 k_mix_mask;
-extern volatile u32 k_mix_lines;
+u8 *k_ring_start(int c, u16 *len);
+void k_ring_stop(int c);
+int k_ring_on(int c);
+void k_ring_tick(u32 clocks, const u16 *per);
+void k_mix_run(void);
+extern volatile u8 k_mixing;
 
 /* memory */
 void k_mem_init(void);
 void k_mem_free_tag(int tag);
+const u8 *k_file_in_ram(int id);
 
 int k_get_sr(void);
 void kmain(void);

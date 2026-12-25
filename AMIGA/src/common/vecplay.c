@@ -105,8 +105,7 @@ static void blit_next(void)
 /* blitter ready (interrupt) */
 static void blit_done(void)
 {
-    /* (a late request of the last line must not start the next one) */
-    if (q_busy && !stalled && !(DMACONR & DMAF_BLTDONE))
+    if (q_busy && !stalled && k_blit_ended())
         blit_next();
 }
 
@@ -161,6 +160,9 @@ static u32 *cop_switch;
 
 static void vbl(void)
 {
+    /* (should the end of a blit ever be missed) */
+    if (q_busy && !stalled && !(DMACONR & DMAF_BLTDONE) && !(INTREQR & INTF_BLIT))
+        blit_next();
     if (started && n_shown < n_ready && (s32)(k_frames - t_due[n_shown % 3]) >= 0) {
         u32 c = (u32)va_cop[n_shown % 3];
         if ((VPOSR & 1) || (VHPOSR >> 8) >= SWITCH - 3)

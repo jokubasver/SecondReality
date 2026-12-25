@@ -1,22 +1,23 @@
 """Demo file manifest: the order here defines file ids (F_<name>) and disk layout."""
 
-# (output name, module, start orders [a-b = stop at b], sample budget bytes)
-# Paula channels mixed by the CPU (2 voices each): 0 = 4 voices,
-# 8 = 5 voices (channel 3 mixes), 12 = 6 voices (channels 2 and 3 mix)
-import os as _os
-MIXMASK = _os.environ.get('MIXMASK', '0')
+# Where the part on the screen leaves the CPU time for it, the music gets more
+# than Paula's 4 voices: first-last order:voices to add:percent of the CPU
+MIX0 = ('0-3:4:60,13-17:2:35/'          # ALKU's first texts, BEGLOGO
+        '25-43:4:65,44-255:4:60')       # ENDLOGO and CRED, ENDSCRL
+MIX1 = ('20-38:2:40,39-41:2:35,'        # TECHNO, PANIC
+        '42-44:2:40,96-255:2:40')       # MNTSCRL, JPLOGO
 
 # name, module, stream start orders, sample budget, extra converter options
 MUSIC = [
-    ('mus0', '../MAIN/MUSIC0.S3M', '0,18', 200000, ['--mixmask', MIXMASK, '--all8', '214']),
-    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--trim-order', '92', '--mixmask', MIXMASK, '--all8', '214']),
+    ('mus0', '../MAIN/MUSIC0.S3M', '0,18', 200000, ['--all8', '--mix', MIX0]),
+    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--trim-order', '92', '--all8', '--mix', MIX1]),
 ]
 
 # part directories under src/parts
 PARTS = ['test', 'alku', 'u2a', 'pam', 'beglogo', 'glenz', 'tunneli', 'techno', 'panic', 'mntscrl', 'lens', 'plz', 'dots', 'water', 'coman', 'jplogo', 'u2e', 'endlogo', 'cred', 'endscrl']
 
 # Files on "disk 3" are only in the WHDLoad version (disk.3, this many bytes)
-EXTRA_SIZE = 0x20000
+EXTRA_SIZE = 0x34000
 
 # (id, path, packing: lz | delta | store, disk)
 FILES = [

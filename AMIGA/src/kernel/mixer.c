@@ -1,21 +1,19 @@
 /*
- * Software mixer: Paula channels in the stream's mixer mask play blocks
- * that the CPU mixes from 2 voices each (voices the converter could not
- * give a channel of their own).
+ * More voices than Paula has: where the music stream says so, a channel
+ * does not play a sample but loops over a small buffer (its ring), into
+ * which the CPU puts one or two voices.
  *
- * Each mixer channel alternates between two blocks of blen samples (about
- * 15 ms: 128 at 8287 Hz, 256 at 16574 Hz).  The
- * audio interrupt comes when Paula starts a block: the other block is
- * queued behind it and mixed (at interrupt level 2, so display and blitter
- * interrupts still come through) while this one plays.
+ * Everything is worked out by the converter (tools/ringmix.py; its plan()
+ * does the same as this file, sample by sample).  The music interrupt
+ * reads the stream one tick ahead, so the voices of a tick are written
+ * while the one before is playing.  The tick timer and Paula run from the
+ * same clock: the number of samples Paula plays in a tick is known, and no
+ * audio interrupts are needed to stay in step.
  *
- * The music tick (level 6) does not touch the voices the mixer works on:
- * it posts changes, which are taken over at the start of each block.
+ * The mixing itself runs at interrupt level 2, so that display, blitter and
+ * music interrupts come through.
  */
 #include "kernel_int.h"
-
-#define MIXBLK 256                   /* largest block */
-#define NMV 8                       /* up to 4 mixer channels x 2 voices */
 
 struct mixv {                       /* layout used by mixasm.S */
     const u8 *base;
@@ -23,33 +21,50 @@ struct mixv {                       /* layout used by mixasm.S */
     u32 step;
     const s8 *tab;
 };
-
-void mix2(u8 *out, int n, struct mixv *a, struct mixv *b);
+void mix_copy(u8 *out, int n, struct mixv *v);
+void mix_set1(u8 *out, int n, struct mixv *v);
+void mix_add1(u8 *out, int n, struct mixv *v);
+void mix_sets(u8 *out, int n, struct mixv *v);
+void mix_adds(u8 *out, int n, struct mixv *v);
+void mix_setf(u8 *out, int n, struct mixv *v);
+void mix_addf(u8 *out, int n, struct mixv *v);
 
 struct voice {
-    int on;
+    u8 on;
+    u8 q;                           /* volume 0..32 */
+    u16 step;                       /* 4.12 */
     const u8 *smp;                  /* sample start */
     u32 end;                        /* bytes: loop end or sample end */
-    u32 lb, ll;                     /* loop start / length in bytes, ll 0 = one-shot */
+    u32 ll;                         /* loop length in bytes, 0 = one-shot */
     u32 ipos;                       /* integer position (bytes from smp) */
     u16 frac;
-    u32 step;                       /* 16.16 */
-    u8 q;                           /* volume 0..32 */
 };
-
-static struct voice mv[NMV];
-static struct voice pend[NMV];
-static volatile u8 pflags[NMV];
+#define NV 8                        /* 2 for each channel */
+static struct voice mv[NV], pend[NV];
+static volatile u8 pflags[NV];      /* what is new in pend */
 #define P_TRIG 1
 #define P_STEP 2
 #define P_VOL 4
 #define P_STOP 8
 
+static struct {
+    u8 on;
+    u16 wr;                         /* where the next tick's samples go */
+    u32 rem;                        /* Paula clocks into the current sample */
+} ring[4];
+static volatile u16 jpos[4], jlen[4];   /* the samples to write now */
+volatile u8 k_mixing;
+#define RINGBUF(c) ((u8 *)(RING_BUF + (c) * RING_SIZE))
+
 static s8 voltab[33][256];
 static s8 (*vt)[256] = voltab;      /* the table in use (a fast RAM copy) */
 static u8 *fbuf;                    /* fast RAM mixing buffer, 0 = mix into chip */
 
-/* pool: 0x2400 bytes of fast memory for the table and a mixing buffer
+#if defined(FPSSTAT) || defined(DEBUG)
+volatile u32 k_mix_lines;           /* raster lines spent mixing */
+#endif
+
+/* pool: 0x2600 bytes of fast memory for the table and a mixing buffer
  * (0: back to chip RAM) */
 void k_mix_fast(u8 *pool)
 {
@@ -62,35 +77,18 @@ void k_mix_fast(u8 *pool)
     vt = (s8 (*)[256])pool;
     fbuf = pool + 0x2100;
 }
-static u8 blk[4][2][MIXBLK] __attribute__((aligned(4)));
-static int blen = 128;              /* block length in use */
-static u8 zero[4];
-static int nmix;                    /* mixer channels */
-static int mixch[4];                /* their Paula channel numbers */
-static u16 mixper;
-static int alt[4];
-static volatile u8 todo[4];         /* block + 1 to mix, 0 none */
-static volatile int mixing;
-u16 k_mix_mask;
-
-volatile u32 k_mix_lines;           /* raster lines spent mixing (statistics) */
 
 void k_mix_init(void)
 {
     int q, u;
     for (q = 0; q <= 32; q++)
         for (u = 0; u < 256; u++)
-            voltab[q][u] = ((s8)u * q) >> 6;
-}
-
-/* 16.16 step for a Paula period: mixer period / period */
-static u32 period_step(u16 per)
-{
-    u32 hi, rem;
-    if (!per) return 0;
-    hi = mixper / per;
-    rem = mixper % per;
-    return (hi << 16) | (((rem << 16) / per) & 0xffff);
+            voltab[q][u] = ((s8)u * q + 16) >> 5;
+    /* level 2 is only requested by k_ring_tick (and the keyboard) */
+    CIAA_ICR = 0x7f;
+    (void)CIAA_ICR;
+    INTREQ = INTF_PORTS;
+    INTENA = INTF_SETCLR | INTF_PORTS;
 }
 
 /* --------------------------------------------- called from the music tick */
@@ -98,23 +96,21 @@ void k_mix_trigger(int v, const u8 *smp, u32 lenb, u32 lbb, u32 llb, u32 offb)
 {
     struct voice *p = &pend[v];
     p->smp = smp;
-    p->lb = lbb;
     p->ll = llb;
     p->end = llb ? lbb + llb : lenb;
     p->ipos = offb;
-    p->frac = 0;
     pflags[v] = (pflags[v] & ~P_STOP) | P_TRIG;
 }
 
-void k_mix_period(int v, u16 per)
+void k_mix_step(int v, u16 step)
 {
-    pend[v].step = period_step(per);
+    pend[v].step = step;
     pflags[v] |= P_STEP;
 }
 
-void k_mix_volume(int v, u8 vol)
+void k_mix_volume(int v, u8 q)
 {
-    pend[v].q = vol > 32 ? 32 : vol;
+    pend[v].q = q;
     pflags[v] |= P_VOL;
 }
 
@@ -123,204 +119,164 @@ void k_mix_stop(int v)
     pflags[v] = (pflags[v] & ~P_TRIG) | P_STOP;
 }
 
+/* From the next tick on the channel plays its ring: returns the address to
+ * start at, *len the words up to the ring's end. */
+u8 *k_ring_start(int c, u16 *len)
+{
+    u16 w = (ring[c].wr + 1) & ~1;
+    if (w > RING_SIZE - 64) w = 0;
+    ring[c].wr = w;
+    ring[c].rem = 0;
+    ring[c].on = 1;
+    jlen[c] = 0;
+    *len = (RING_SIZE - w) >> 1;
+    return RINGBUF(c) + w;
+}
+
+void k_ring_stop(int c)
+{
+    ring[c].on = 0;
+    jlen[c] = 0;
+    k_mix_stop(c * 2);
+    k_mix_stop(c * 2 + 1);
+}
+
+int k_ring_on(int c) { return ring[c].on; }
+
+/* one more tick (clocks: its length) has been read from the stream */
+void k_ring_tick(u32 clocks, const u16 *per)
+{
+    int c, any = 0;
+    for (c = 0; c < 4; c++) {
+        u32 r;
+        u16 n;
+        if (!ring[c].on) continue;
+        r = ring[c].rem + clocks;
+        __asm__("divu.w %1,%0" : "+d"(r) : "dm"(per[c]));
+        n = r;
+        ring[c].rem = r >> 16;
+        if (!jlen[c]) jpos[c] = ring[c].wr;
+        jlen[c] += n;
+        ring[c].wr = (ring[c].wr + n) & (RING_SIZE - 1);
+        any = 1;
+    }
+    if (any)
+        INTREQ = INTF_SETCLR | INTF_PORTS;
+}
+
 /* ------------------------------------------------------------- mixing */
-static void take_pending(void)
+/* takes over the changes for channel c, whose samples go to ring position
+ * wr next */
+static void take_pending(int c, u16 wr)
 {
     int v;
-    u16 sr;
-    __asm__ volatile("move.w %%sr,%0; ori.w #0x0700,%%sr" : "=d"(sr));
-    for (v = 0; v < 2 * nmix; v++) {
+    for (v = c * 2; v < c * 2 + 2; v++) {
         u8 f = pflags[v];
         struct voice *m = &mv[v], *p = &pend[v];
         if (!f) continue;
-        if (f & P_TRIG) {
-            m->smp = p->smp; m->end = p->end; m->lb = p->lb; m->ll = p->ll;
-            m->ipos = p->ipos; m->frac = 0;
-            m->on = m->ipos < m->end;
-        }
+        pflags[v] = 0;
         if (f & P_STEP) m->step = p->step;
         if (f & P_VOL) m->q = p->q;
         if (f & P_STOP) m->on = 0;
-        pflags[v] = 0;
-    }
-    __asm__ volatile("move.w %0,%%sr" :: "d"(sr));
-}
-
-/* samples (up to n) before voice m reaches its end */
-static int until_end(struct voice *m, int n)
-{
-    /* frames advanced in n samples, rounded up (16 bit multiply only) */
-    u32 adv = (mulu16(n, m->step >> 8) >> 8) + n + 1;
-    u32 left;
-    if (m->ipos + adv < m->end)
-        return n;
-    left = ((m->end - m->ipos) << 16) - m->frac;
-    return (left + m->step - 1) / m->step;
-}
-
-static void setup(struct mixv *x, struct voice *m)
-{
-    if (!m->on || !m->step) {
-        x->base = zero;
-        x->pos = 0;
-        x->step = 0;
-        x->tab = vt[0];
-        return;
-    }
-    x->base = m->smp + m->ipos;
-    x->pos = (u32)m->frac << 16;
-    x->step = (m->step << 16) | (m->step >> 16);
-    x->tab = vt[m->q];
-}
-
-static void advance(struct mixv *x, struct voice *m)
-{
-    if (!m->on || !m->step) return;
-    m->ipos += x->pos & 0xffff;
-    m->frac = x->pos >> 16;
-    if (m->ipos >= m->end) {
-        if (m->ll) {
-            while (m->ipos >= m->end)
-                m->ipos -= m->ll;
-        } else
-            m->on = 0;
+        if (f & P_TRIG) {
+            m->smp = p->smp; m->end = p->end; m->ll = p->ll;
+            m->ipos = p->ipos; m->frac = 0;
+            /* the voice that is only copied: even addresses to even ones */
+            if (m->step == 0x1000 && ((m->ipos ^ wr) & 1) && m->ipos + 1 < m->end)
+                m->ipos++;
+            m->on = m->ipos < m->end;
+        }
     }
 }
 
-static void mix_block(int c, u8 *out)
+/* n samples of voice m to out; the first voice is written (and silence
+ * after its end), the second added */
+static void run(struct voice *m, u8 *out, int n, int add)
 {
-#ifdef MIXBENCH
-    {
-        /* benchmark: inner loop only, positions not kept */
-        static struct mixv xa, xb;
-        struct voice *a = &mv[c * 2], *b = &mv[c * 2 + 1];
-        setup(&xa, a);
-        setup(&xb, b);
-        xa.step &= 0xffff0000; xb.step &= 0xffff0000;
-        mix2(out, blen, &xa, &xb);
-        return;
-    }
-#endif
-    struct voice *a = &mv[c * 2], *b = &mv[c * 2 + 1];
-    struct mixv xa, xb;
-    int n = blen;
-    u8 *dst = out;
-    if (fbuf)
-        out = fbuf;
-    while (n > 0) {
-        int seg = n, s;
-        if (a->on && a->step) { s = until_end(a, seg); if (s < seg) seg = s; }
-        if (b->on && b->step) { s = until_end(b, seg); if (s < seg) seg = s; }
-        if (seg < 1) seg = 1;
-        setup(&xa, a);
-        setup(&xb, b);
-        mix2(out, seg, &xa, &xb);
-        advance(&xa, a);
-        advance(&xb, b);
+    struct mixv x;
+    x.tab = vt[m->q];
+    x.step = (u32)(m->step & 0xfff) << 20 | m->step >> 12;
+    while (n > 0 && m->on) {
+        u32 left = m->end - m->ipos;
+        int seg = n;
+        x.base = m->smp + m->ipos;
+        if (m->step == 0x1000) {
+            if (seg > left) seg = left;
+            if (add) mix_add1(out, seg, &x);
+            else if (m->q == 32) mix_copy(out, seg, &x);
+            else mix_set1(out, seg, &x);
+            m->ipos += seg;
+        } else {
+            if ((mulu16(seg, m->step) >> 12) + 2 > left) {
+                u32 s = (u32)m->step << 4, k = ((left << 16) - m->frac + s - 1) / s;
+                if (k < seg) seg = k;
+            }
+            x.pos = (u32)m->frac << 16;
+            if (m->step < 0x1000) {
+                if (add) mix_adds(out, seg, &x);
+                else mix_sets(out, seg, &x);
+            } else if (add) mix_addf(out, seg, &x);
+            else mix_setf(out, seg, &x);
+            m->ipos += x.pos & 0xffff;
+            m->frac = x.pos >> 16;
+        }
+        if (m->ipos >= m->end) {
+            if (m->ll)
+                do m->ipos -= m->ll; while (m->ipos >= m->end);
+            else
+                m->on = 0;
+        }
         out += seg;
         n -= seg;
     }
-    if (fbuf) {
-        /* the block to chip RAM in longwords */
-        const u32 *f = (const u32 *)fbuf;
-        u32 *d = (u32 *)dst;
-        int i;
-        for (i = 0; i < blen / 4; i++)
-            d[i] = f[i];
-    }
+    if (n > 0 && !add)
+        memset(out, 0, n);
 }
 
-static inline int beamline(void)
-{
-    return ((VPOSR & 1) << 8) | (VHPOSR >> 8);
-}
-
-/* level 4: audio block interrupts of the mixer channels */
-void k_level4(void)
-{
-    u16 r = INTREQR & 0x0780;
-    int c, l0, l1;
-    INTREQ = r;
-    INTREQ = r;
-    /* the mixer channels run in lockstep: the last one's interrupt (Paula
-     * just started a block) queues the other block on all of them, and
-     * that block is mixed now */
-    if (nmix && (r & (INTF_AUD0 << mixch[nmix - 1]))) {
-        for (c = 0; c < nmix; c++) {
-            AUDLC(mixch[c]) = (u32)blk[c][alt[c]];
-            todo[c] = alt[c] + 1;
-            alt[c] ^= 1;
-        }
-    }
-    if (mixing)
-        return;
-    mixing = 1;
-    l0 = beamline();
-    k_set_ipl(2);
-    for (;;) {
-        int any = 0;
-        for (c = 0; c < nmix; c++) {
-            int t = todo[c];
-            if (t) {
-                int bl = t - 1;
-                todo[c] = 0;
-                take_pending();
-                mix_block(c, blk[c][bl]);
-                any = 1;
-            }
-        }
-        if (!any) break;
-    }
-    k_set_ipl(4);
-    l1 = beamline();
-    k_mix_lines += l1 >= l0 ? l1 - l0 : l1 + 313 - l0;
-    mixing = 0;
-}
-
-/* ------------------------------------------------------ start / stop */
-void k_mix_start(u16 mask, u16 period, u8 master)
-{
-    int c, v;
-    k_mix_stop_all();
-    k_mix_mask = mask;
-    mixper = period;
-    blen = period < 300 ? 256 : 128;
-    nmix = 0;
-    for (c = 0; c < 4; c++)
-        if (mask & (1 << c))
-            mixch[nmix++] = c;
-    for (v = 0; v < NMV; v++) {
-        mv[v].on = 0;
-        pflags[v] = 0;
-    }
-    for (c = 0; c < nmix; c++) {
-        int ch = mixch[c];
-        memset(blk[c], 0, sizeof(blk[c]));
-        alt[c] = 1;
-        todo[c] = 0;
-        AUDLC(ch) = (u32)blk[c][0];
-        AUDLEN(ch) = blen / 2;
-        AUDPER(ch) = period;
-        AUDVOL(ch) = master;
-    }
-    if (!nmix) return;
-    INTREQ = 0x0780;
-    INTENA = INTF_SETCLR | (INTF_AUD0 << mixch[nmix - 1]);
-    DMACON = DMAF_SETCLR | DMAF_MASTER | mask;
-}
-
-void k_mix_stop_all(void)
-{
-    INTENA = 0x0780;
-    if (k_mix_mask)
-        DMACON = k_mix_mask;
-    k_mix_mask = 0;
-    nmix = 0;
-}
-
-void k_mix_master(u8 master)
+/* level 2: writes the samples of the next tick */
+void k_mix_run(void)
 {
     int c;
-    for (c = 0; c < nmix; c++)
-        AUDVOL(mixch[c]) = master;
+#if defined(FPSSTAT) || defined(DEBUG)
+    int l0 = (*(volatile u32 *)0xdff004 >> 8) & 0x1ff, l1;
+#endif
+    k_mixing = 1;
+    for (c = 0; c < 4; c++) {
+        u16 n, p;
+        if (!jlen[c]) continue;
+        k_set_ipl(6);
+        n = jlen[c];
+        p = jpos[c];
+        jlen[c] = 0;
+        take_pending(c, p);
+        k_set_ipl(2);
+        if (n > RING_SIZE) n = RING_SIZE;
+        while (n) {
+            struct voice *a = &mv[c * 2];
+            u16 seg = RING_SIZE - p;
+            u8 *dst = RINGBUF(c) + p, *out = fbuf ? fbuf + (p & 3) : dst;
+            if (seg > n) seg = n;
+            if (!a->on) {
+                run(a + 1, out, seg, 0);
+            } else {
+                run(a, out, seg, 0);
+                if (a[1].on) run(a + 1, out, seg, 1);
+            }
+            if (fbuf) memcpy(dst, out, seg);
+            p = (p + seg) & (RING_SIZE - 1);
+            n -= seg;
+        }
+    }
+    k_mixing = 0;
+#if defined(FPSSTAT) || defined(DEBUG)
+    l1 = (*(volatile u32 *)0xdff004 >> 8) & 0x1ff;
+    k_mix_lines += l1 >= l0 ? l1 - l0 : l1 + 313 - l0;
+#endif
+}
+
+void k_mix_reset(void)
+{
+    int c;
+    for (c = 0; c < 4; c++)
+        k_ring_stop(c);
 }

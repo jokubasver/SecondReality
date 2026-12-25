@@ -37,8 +37,10 @@ static volatile int clear_n;        /* .. and how many */
 /* clears the planes one after the other (blitter interrupt) */
 static void clear_next(void)
 {
-    if (!clear_n || (DMACONR & 0x4000))
+    if (!clear_n)
         return;
+    while (!k_blit_ended())             /* (nothing else uses the blitter) */
+        ;
     clear_n--;
     BLTDPT = clear_at;
     clear_at += PLANE;
@@ -118,11 +120,14 @@ void part_main(void)
             ;
         k_wait_blitter();
         clear_at = (u32)buf[cur ? cur - 1 : 2] + ABOVE * 40;
-        clear_n = 3;
         BLTCON0 = 0x0100;
         BLTCON1 = 0;
         BLTDMOD = 0;
+        k_set_ipl(3);
+        INTREQ = INTF_BLIT;
+        clear_n = 3;
         clear_next();
+        k_set_ipl(0);
     }
     while (clear_n)
         ;

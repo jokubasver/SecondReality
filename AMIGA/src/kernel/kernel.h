@@ -81,6 +81,8 @@ void k_blank(void);                      /* black screen, bitplanes off */
 void k_hold_old(void);
 void k_release_old(void);
 void k_wait_blitter(void);
+/* For the blitter interrupt: has the blit ended?  (0: an old request) */
+int k_blit_ended(void);
 /* A copper list that shows nothing (colour 0 black). */
 extern u32 k_empty_copper[];
 

@@ -1,7 +1,7 @@
 /* Optimal voice allocation (used by tools/opt_alloc.py).
  *
  * Every tick each of the 8 voices is off, on a left or on a right Paula
- * channel (2 of each).  The cost of a choice is how much the loudness in
+ * channel (2 of each, or more where the CPU mixes).  The cost of a choice is how much the loudness in
  * each frequency band differs from the full mix, in both ears; notes cut
  * short or started late cost extra.  The cheapest path through the whole
  * song is found by dynamic programming (nothing is decided locally).
@@ -21,31 +21,11 @@
  * cut[t][v]:  cost of silencing voice v at t in mid-note
  * late[t][v]: cost of starting voice v at t in mid-note
  * trig[t][v]: 1 = a new note starts, 2 = voice silent
- * pairs[t]: bit k = the two voices of pair k (PA, PB) can share a channel
+ * cap[t], xc[t]: how many voices more than 2 per side can be added by the
+ *              CPU (both sides together), and what each of them costs
  * out[t][v]: 0 off, 1 left, 2 right */
-static const int PA[12] = {0,0,0,2,2,4, 1,1,1,3,3,5}, PB[12] = {2,4,6,4,6,6, 3,5,7,5,7,7};
-
-/* can the voices of this choice share 2 channels per side? */
-static int fits(const int *d, unsigned pm, int nl, int nr)
-{
-    int k, j, s = 0;
-    unsigned ok = 0;
-    for (k = 0; k < 12; k++)
-        if (pm >> k & 1 && d[PA[k]] && d[PA[k]] == d[PB[k]]) ok |= 1u << k;
-    for (s = 1; s <= 2; s++) {
-        int need = (s == 1 ? nl : nr) - 2, got = 0;
-        for (k = 0; k < 12; k++) if (ok >> k & 1 && d[PA[k]] == s) {
-            if (!got) got = 1;
-            for (j = 0; j < k; j++)
-                if (ok >> j & 1 && d[PA[j]] == s && PA[j] != PA[k] && PA[j] != PB[k] && PB[j] != PA[k] && PB[j] != PB[k]) got = 2;
-        }
-        if (got < need) return 0;
-    }
-    return 1;
-}
-
 int pick_voices(int nt, int nb, const float *E, const float *miss, const float *cut, const float *late,
-           const unsigned char *trig, const unsigned short *pairs, float near, float far, float cross, unsigned char *out)
+           const unsigned char *trig, const unsigned char *cap, const float *xc, float near, float far, float cross, unsigned char *out)
 {
     static int pw[NV + 1], val[NG], dig[NG][NV], nl[NG], nr[NG];
     int nval = 0, i, v, t, b;
@@ -105,11 +85,10 @@ int pick_voices(int nt, int nb, const float *E, const float *miss, const float *
         for (i = 0; i < nval; i++) {
             int st = val[i], on[NV], sd[NV], n = 0, k;
             if (cost[st] > 1e11f) continue;
-            if (nl[st] > 2 || nr[st] > 2) {
-                if (!pairs || !pairs[t] || !fits(dig[st], pairs[t], nl[st], nr[st])) continue;
-            }
+            int extra = (nl[st] > 2 ? nl[st] - 2 : 0) + (nr[st] > 2 ? nr[st] - 2 : 0);
+            if (extra > cap[t]) continue;
             for (v = 0; v < NV; v++) if (dig[st][v]) { on[n] = v; sd[n++] = dig[st][v]; }
-            float c = 0;
+            float c = extra * xc[t];
             for (b = 0; b < nb; b++) {
                 float l = 0, r = 0;
                 for (k = 0; k < n; k++) {

@@ -41,7 +41,7 @@ expmem:	.long	2*ADF_SIZE+EXTRA_SIZE+FASTPOOL+FASTPART	| ws_ExpMem (address after
 	.word	0			| ws_kickcrc
 	.word	config-base		| ws_config: settings in the WHDLoad window
 
-config:	.ascii	"C1:L:Music:4 voices (Paula),8 voices 16.5 kHz (fast CPU),8 voices 8.3 kHz"
+config:	.ascii	"C1:L:Music:Standard (as on an A500),All 8 voices (accelerators)"
 	.ascii	";C2:B:Effects in Fast RAM (accelerators)"
 	.byte	0
 
@@ -51,7 +51,7 @@ info:	.ascii	"Amiga port by Claude"
 	.byte	10
 	.ascii	"Quit with F10"
 	.byte	10
-	.ascii	"8 voices and Fast RAM: for accelerators"
+	.ascii	"All 8 voices and Fast RAM: for accelerators"
 	.byte	0
 	.even
 

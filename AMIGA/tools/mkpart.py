@@ -27,7 +27,7 @@ def main(elfpath, out):
     if bss is not None and bss['sh_size']:
         if len(image) < bss['sh_addr']: image += bytes(bss['sh_addr'] - len(image))
         image += bytes(bss['sh_size'])
-    image += bytes((-len(image) & 3) + 4)   # the gap in part.ld
+    image += bytes((-len(image) & 3) + 64)  # the gap in part.ld
     chip = len(image)
     s = f.get_section_by_name('.chip')
     if s is not None and s['sh_size']:
@@ -58,6 +58,11 @@ def main(elfpath, out):
                 sys.exit('unsupported relocation type %d (%s)' % (t, sym.name))
             if sym['st_shndx'] == 'SHN_ABS':
                 continue    # kernel symbol: absolute already
+            # the kernel tells by the address where a pointer goes: one before
+            # or past the end of its data must not look like the other kind
+            v = sym['st_value'] + r['r_addend']
+            if (v >= chip) != (f.get_section(sym['st_shndx']).name == '.chip'):
+                sys.exit('pointer to %s + %d would be moved to the wrong memory' % (sym.name or f.get_section(sym['st_shndx']).name, r['r_addend']))
             rels.append(r['r_offset'])
     rels.sort()
     hdr = struct.pack('>4sIIII', b'SRPT', len(image), chip, entry, len(rels))
