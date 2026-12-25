@@ -129,7 +129,11 @@ def picture(rows, pal6, out_w, out_h, ncolors, dither=True, crop=None):
         im = im.crop(crop)
     if im.size != (out_w, out_h):
         im = im.resize((out_w, out_h), Image.BOX)
-    return quantize(im, ncolors, dither=dither)
+    if not dither:
+        return quantize(im, ncolors, dither=False)
+    import numpy as np, quant
+    _, idx, pal = quant.picture(np.array(im, float), ncolors)
+    return idx.tolist(), [tuple(int(v) for v in c) for c in pal]
 
 
 def copper_colors(pal8):

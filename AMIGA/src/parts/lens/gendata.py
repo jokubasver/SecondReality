@@ -15,7 +15,11 @@ def words(n):
 PAD = 12                       # chunky padding rows above and below
 exb = seg('EXB')
 pal = [tuple(exb[16 + i * 3:19 + i * 3]) for i in range(256)]
-pix = exb[784:784 + 64000]
+pix = bytearray(exb[784:784 + 64000])
+for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pentagram.txt')):
+    v = [int(x) for x in line.split('#')[0].split()]
+    if v:
+        pix[v[0]:v[0] + len(v) - 1] = bytes(v[1:])
 rows = [pix[y * 320:(y + 1) * 320] for y in range(200)]
 idx, q = gfxconv.picture(rows, pal[:64], 320, 200, 16)
 # the darkest colour goes to index 0 (it is also the border colour)

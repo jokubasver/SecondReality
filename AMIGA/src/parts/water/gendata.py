@@ -26,17 +26,15 @@ H.array('bgpal', gfxconv.pal6(q))
 # the sword strip in its own 16 colours (palette entries 16-31): per pixel
 # 0 (none) or 16 + colour; 158 empty columns in front and behind (the
 # original keeps scrolling empty columns once the image has passed)
-from PIL import Image
 font = mk[778:778 + 400 * 34]
 SW = 390
 FW = 158 + SW + 160
 used = sorted(set(v for v in font if v))
-im = Image.new('RGB', (len(used), 1))
-im.putdata([tuple(min(255, c * 4) for c in pal[v]) for v in used])
-qi = im.quantize(16, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-qmap = {v: qi.getpixel((i, 0)) for i, v in enumerate(used)}
-qp = qi.getpalette()[:48]
-swpal = [(qp[i] >> 2, qp[i + 1] >> 2, qp[i + 2] >> 2) for i in range(0, 48, 3)]
+import numpy as np, quant
+swrgb = np.array([[c * 255 / 63 for c in pal[v]] for v in font if v], float)[None]
+swp = quant.choose_palette(swrgb, 16)
+qmap = {v: int(quant.dither(np.array([[[c * 255 / 63 for c in pal[v]]]], float), swp)[0, 0]) for v in used}
+swpal = [tuple(int(c) >> 2 for c in p) for p in swp]
 strip = []
 for r in range(34):
     strip += [0] * 158 + [16 + qmap[font[r * 400 + x]] if font[r * 400 + x] else 0 for x in range(SW)] + [0] * 160

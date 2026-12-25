@@ -1,6 +1,7 @@
 """The night horizon picture shared by ALKU and U2A (same quantisation)."""
 import os
-import gfxconv
+import gfxconv, quant
+import numpy as np
 
 
 def alku_horizon():
@@ -10,7 +11,8 @@ def alku_horizon():
     pal = [tuple(pal[i:i + 3]) for i in range(0, 768, 3)]
     pal8 = [tuple(min(255, v * 255 // 63) for v in c) for c in pal]
     pic = gfxconv.indexed_to_rgb(640, 150, rows[:150], pal8)
-    idx, qpal = gfxconv.quantize(pic, 16, dither=True)
+    _, idx, qpal = quant.picture(np.array(pic, float), 16)
+    idx, qpal = idx.tolist(), [tuple(int(v) for v in c) for c in qpal]
     order = sorted(range(16), key=lambda i: sum(qpal[i]))
     remap = {o: n for n, o in enumerate(order)}
     qpal = [qpal[o] for o in order]

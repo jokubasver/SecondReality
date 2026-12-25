@@ -5,7 +5,8 @@ row group g: for each plane: the 7 widths, 32 bytes (256 pixels) each,
 the picture centred.  Group 0 and the last group are empty."""
 import sys, os, struct
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../tools'))
-import gfxconv, omf, readp
+import gfxconv, omf, readp, quant
+import numpy as np
 from PIL import Image
 
 out = sys.argv[1]
@@ -26,18 +27,13 @@ WID = [136 + 8 * v for v in range(NV)]
 BROWS = 100
 versions = [src.resize((wv, BROWS), Image.BOX) for wv in WID]
 # shared palette from the base picture, colour 0 black
-q = base.quantize(31, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-qp = q.getpalette()[:93]
-cols = [(0, 0, 0)] + [gfxconv.amiga12(tuple(qp[i:i + 3])) for i in range(0, 93, 3)]
-pimg = Image.new('P', (1, 1))
-flat = [c for p in cols for c in p]
-pimg.putpalette(flat + flat[:3] * (256 - len(cols)))
+cols = [tuple(int(v) for v in c) for c in
+        quant.choose_palette(np.array(base, float), 32, fixed=((0, 0, 0),))]
 
 
 def rows256(im):
-    qi = im.quantize(palette=pimg, dither=Image.Dither.FLOYDSTEINBERG)
     wv, hv = im.size
-    data = list(qi.get_flattened_data()) if hasattr(qi, "get_flattened_data") else list(qi.getdata())
+    data = quant.dither(np.array(im, float), np.array(cols, float)).reshape(-1).tolist()
     rr = []
     for y in range(hv):
         left = (256 - wv) // 2
