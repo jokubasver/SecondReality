@@ -1,6 +1,7 @@
 | WHDLoad slave for the Amiga port of Second Reality.
 |
-| Loads both disk images (disk.1, disk.2) into ExpMem, copies the kernel to
+| Loads the disk images (disk.1, disk.2; disk.3 = EXTRA_SIZE bytes of files
+| only used here) into ExpMem, copies the kernel to
 | its link address 0x400 and starts it at its WHDLoad entry (0x408) with
 | a0 = disk images, a1 = resload, d0 = quit key.  The kernel then reads its
 | files from memory instead of the floppy drive.  Fully PC relative.
@@ -31,7 +32,7 @@ base:
 	.byte	0			| ws_keydebug
 keyexit:
 	.byte	0x59			| ws_keyexit: F10
-expmem:	.long	2*ADF_SIZE+FASTPOOL+FASTPART	| ws_ExpMem (address after install)
+expmem:	.long	2*ADF_SIZE+EXTRA_SIZE+FASTPOOL+FASTPART	| ws_ExpMem (address after install)
 	.word	name-base		| ws_name
 	.word	copy-base		| ws_copy
 	.word	info-base		| ws_info
@@ -67,6 +68,12 @@ start:
 	moveq	#2,d2
 	move.l	a3,a0
 	add.l	#ADF_SIZE,a0
+	jsr	resload_DiskLoad(a2)
+	moveq	#0,d0
+	move.l	#EXTRA_SIZE,d1
+	moveq	#3,d2
+	move.l	a3,a0
+	add.l	#2*ADF_SIZE,a0
 	jsr	resload_DiskLoad(a2)
 	| kernel image: disk 1 offset 1024 -> 0x400 (up to the stack area)
 	lea	1024(a3),a0

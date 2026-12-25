@@ -103,6 +103,7 @@ static void dbg_hex(int cell, u32 v)
         }
     }
 }
+extern const void *cur_copper;
 void k_debug_status(u32 a, u32 b, u32 c, u32 d)
 {
     u32 *cp = dbgcop;
@@ -135,7 +136,10 @@ void k_debug_status(u32 a, u32 b, u32 c, u32 d)
     *cp++ = CMOVE(R_COLOR00 + 2, 0xfff);
     *cp++ = CWAIT(0x36, 0x07);
     *cp++ = CMOVE(R_BPLCON0, 0x0200);
-    *cp++ = CEND;
+    /* on to the part's list (what it does before line 0x36 comes late) */
+    *cp++ = CMOVE(R_COP2LCH, (u32)cur_copper >> 16);
+    *cp++ = CMOVE(R_COP2LCH + 2, (u32)cur_copper & 0xffff);
+    *cp++ = CMOVE(R_COPJMP2, 0);
     COP1LC = (u32)dbgcop;
     DMACON = DMAF_SETCLR | DMAF_RASTER;
 }

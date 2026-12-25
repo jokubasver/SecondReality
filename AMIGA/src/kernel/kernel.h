@@ -18,6 +18,9 @@ extern volatile u32 k_frames;            /* VBL counter (50 Hz) */
 /* Waits for the next vertical blank; returns frames passed since the
  * previous call (at least 1).  Equivalent of dis_waitb(). */
 int k_waitvbl(void);
+#ifdef FPSSTAT
+void k_stat(int fields);                 /* counts a picture that took so long */
+#endif
 /* Waits until the beam reaches line y (0..311). */
 void k_waitline(int y);
 /* User hooks, called from the level 3 interrupt. */

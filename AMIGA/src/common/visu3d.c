@@ -416,6 +416,9 @@ static void draw_poly(struct v3scene *s, const struct v3obj *o, const u16 *pd)
     s16 *pt = pts + 2;
     struct v3box box;
     int flags = pd[0] >> 8, n, col;
+#ifdef V3_HOOK_POLY
+    V3_HOOK_POLY(pd);                     /* host tools */
+#endif
     PB(4);
     n = v3_prep(pd, vo, pt, &box);
     if (box.xmax == NEAR) {
@@ -633,6 +636,9 @@ void v3_draw_(struct v3scene *s, struct v3screen *scr)
     for (a = 0; a < n; a++) {
         int k = order[a];
         W = mats[k];
+#ifdef V3_HOOK_POLY
+        v3_hook_inst = k;
+#endif
         draw_object(s, &s->objs[s->inst[k]]);
     }
     v3_sync();

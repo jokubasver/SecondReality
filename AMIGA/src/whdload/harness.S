@@ -1,12 +1,13 @@
 | Test harness that stands in for WHDLoad in the emulator (not shipped).
-| Booted from DF0: reads DF1/DF2 (the two demo ADFs) into fast memory, kills
+| Booted from DF0: reads DF1/DF2 (the two demo ADFs) and the start of DF3
+| (disk.3, see tools/whdtest.py) into fast memory, kills
 | the OS and calls the slave (appended at "slave") with a fake resload table.
 | Green screen = resload_Abort reached, red = unsupported resload call.
 	.equ	ADF_SIZE, 901120
 	.text
 hstart:
 	move.l	a1,a5
-	move.l	#2*ADF_SIZE,d0
+	move.l	#2*ADF_SIZE+EXTRA_SIZE,d0
 	moveq	#4,d1			| MEMF_FAST
 	jsr	-198(a6)
 	tst.l	d0
@@ -17,7 +18,7 @@ fail_1:	move.w	#0x00f,0xdff180
 ok_1:
 	lea	images(pc),a0
 	move.l	d0,(a0)
-	move.l	#2*ADF_SIZE+0x58000+0x60000,d0	| ExpMem: images + fast pools (slave FASTPOOL, FASTPART)
+	move.l	#2*ADF_SIZE+EXTRA_SIZE+0x58000+0x60000,d0	| ExpMem: images + fast pools (slave FASTPOOL, FASTPART)
 	moveq	#4,d1
 	jsr	-198(a6)
 	tst.l	d0
@@ -75,11 +76,16 @@ ok_5:
 	move.l	a3,a1
 	move.w	#2,28(a1)
 	move.l	images(pc),d0
+	move.l	#ADF_SIZE,d1
 	cmp.w	#1,d7
 	beq.s	2f
-	add.l	#ADF_SIZE,d0
+	add.l	d1,d0
+	cmp.w	#2,d7
+	beq.s	2f
+	add.l	d1,d0
+	move.l	#EXTRA_SIZE,d1
 2:	move.l	d0,40(a1)
-	move.l	#ADF_SIZE,36(a1)
+	move.l	d1,36(a1)
 	clr.l	44(a1)
 	jsr	-456(a6)
 	tst.b	31(a3)
@@ -93,7 +99,7 @@ ok_6:
 	clr.l	36(a1)
 	jsr	-456(a6)
 	addq.w	#1,d7
-	cmp.w	#3,d7
+	cmp.w	#4,d7
 	bne	unit
 	lea	super(pc),a5
 	jsr	-30(a6)
@@ -173,6 +179,9 @@ r_flush:
 r_disk:	movem.l	d1-d2/a1,-(sp)
 	move.l	images(pc),a1
 	cmp.l	#1,d2
+	beq.s	1f
+	add.l	#ADF_SIZE,a1
+	cmp.l	#2,d2
 	beq.s	1f
 	add.l	#ADF_SIZE,a1
 1:	add.l	d0,a1

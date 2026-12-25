@@ -7,6 +7,7 @@
  * DMA restart after a sample trigger.
  */
 #include "kernel_int.h"
+#include "files.h"
 
 struct smp {
     u32 off;
@@ -46,13 +47,13 @@ static volatile int playing;
 static const u8 *bank_pcm;
 static const u8 *mix_pcm;       /* samples the mixer reads: a fast RAM copy if there is one */
 
-/* WHDLoad: the fast pool after the disk images in ExpMem (see slave.S) */
+/* WHDLoad: the fast pool after the three disk images in ExpMem (see slave.S) */
 #define FASTPOOL 0x58000
 u8 *k_fast_pool(void)
 {
     extern u8 *k_ramdisk;
     extern void *k_whd_resload;
-    return k_whd_resload && k_ramdisk ? k_ramdisk + 2 * 901120 : 0;
+    return k_whd_resload && k_ramdisk ? k_ramdisk + 2 * 901120 + EXTRA_SIZE : 0;
 }
 static const struct smp *bank_tab;
 static const struct stream_hdr *stream;

@@ -127,6 +127,27 @@ static u32 last_wait;
 
 static void trim_check(void);
 
+#ifdef FPSSTAT
+/* a picture took d fields */
+void k_stat(int d)
+{
+    /* per part: waits that came 2+ frames after the last one (high
+     * word) and the frames they took (low word) */
+    extern u32 k_memstat[32];
+    extern int k_memstat_part;
+    if (d >= 2 && d < 100) k_memstat[k_memstat_part & 31] += 0x10000 + d;
+#ifdef DEBUG_OVERLAY
+    {
+        /* live: waits and frames in the last FPSN waits */
+        extern volatile u32 k_dbg_val;
+        static u32 nw, fr, sw;
+        nw++; fr += d; if (d >= 2) sw++;
+        if (nw >= FPSN) { k_dbg_val = (sw << 16) | fr; nw = fr = sw = 0; }
+    }
+#endif
+}
+#endif
+
 int k_waitvbl(void)
 {
     u32 f = k_frames;
@@ -137,22 +158,7 @@ int k_waitvbl(void)
     d = k_frames - last_wait;
     last_wait = k_frames;
 #ifdef FPSSTAT
-    {
-        /* per part: waits that came 2+ frames after the last one (high
-         * word) and the frames they took (low word) */
-        extern u32 k_memstat[32];
-        extern int k_memstat_part;
-        if (d >= 2 && d < 100) k_memstat[k_memstat_part & 31] += 0x10000 + d;
-#ifdef DEBUG_OVERLAY
-        {
-            /* live: waits and frames in the last FPSN waits */
-            extern volatile u32 k_dbg_val;
-            static u32 nw, fr, sw;
-            nw++; fr += d; if (d >= 2) sw++;
-            if (nw >= FPSN) { k_dbg_val = (sw << 16) | fr; nw = fr = sw = 0; }
-        }
-#endif
-    }
+    k_stat(d);
 #endif
     return d < 1 ? 1 : d;
 }
@@ -195,7 +201,7 @@ u32 k_empty_copper[] = {
 
 static void preload_kick(void);
 static volatile int old_pending, old_hold;
-static const void *cur_copper = k_empty_copper;
+const void *cur_copper = k_empty_copper;
 
 /* A part can keep using the previous part's memory (e.g. its picture)
  * until it calls k_release_old(). */
