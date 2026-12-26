@@ -17,47 +17,49 @@ cube_tex:
 	move.l	(sp)+,a2
 	rts
 
-| void cube_edge(s16 *end, int rows, int x, int u, int v, int dx, int du,
+| void cube_edge(s16 *end, int rows, s32 x, int u, int v, s32 dx, int du,
 |                int dv, int odd)
 |   writes x, u, v (words) for each row, from the bottom row up; end: after
-|   the bottom row's entry; odd: that is an odd row (these have an x half a
-|   texel less, as their texels are half of one to the right)
+|   the bottom row's entry; x, dx: 16.16; odd: that is an odd row (these have
+|   an x half a texel less, as their texels are half of one to the right)
 	.globl	cube_edge
 cube_edge:
-	movem.l	d2-d7,-(sp)
-	move.l	28(sp),a0
-	movem.l	36(sp),d0-d5
+	movem.l	d2-d7/a2,-(sp)
+	move.l	32(sp),a0
+	move.w	38(sp),d0
+	mulu	#6,d0
+	move.l	a0,a1
+	sub.l	d0,a1			| the top row's entry
+	move.w	40(sp),d0
+	move.w	42(sp),d7		| x's fraction
+	move.w	46(sp),d1
+	move.w	50(sp),d2
+	move.w	52(sp),d3
+	lea	54(sp),a2		| the step's fraction
+	move.w	58(sp),d4
+	move.w	62(sp),d5
 	move.w	d3,d6
 	sub.w	#128,d3			| from odd to even
 	add.w	#128,d6			| from even to odd
-	move.l	32(sp),d7
-	lsr.w	#1,d7
-	move.w	d7,a1			| pairs
-	scs	d7			| one more row
-	tst.l	60(sp)
+	tst.w	66(sp)
 	beq.s	1f
 	sub.w	#128,d0
 	exg	d3,d6
-1:	tst.b	d7
+1:	movem.w	d0-d2,-(a0)
+	cmp.l	a1,a0
 	beq.s	2f
-	movem.w	d0-d2,-(a0)
-	sub.w	d6,d0
-	sub.w	d4,d1
-	sub.w	d5,d2
-	exg	d3,d6
-2:	move.w	a1,d7
-	subq.w	#1,d7
-	bmi.s	4f
-3:	movem.w	d0-d2,-(a0)
-	sub.w	d6,d0
+	sub.w	(a2),d7
+	subx.w	d6,d0
 	sub.w	d4,d1
 	sub.w	d5,d2
 	movem.w	d0-d2,-(a0)
-	sub.w	d3,d0
+	sub.w	(a2),d7
+	subx.w	d3,d0
 	sub.w	d4,d1
 	sub.w	d5,d2
-	dbra	d7,3b
-4:	movem.l	(sp)+,d2-d7
+	cmp.l	a1,a0
+	bne.s	1b
+2:	movem.l	(sp)+,d2-d7/a2
 	rts
 
 | void cube_face(const struct face *f)
@@ -281,4 +283,54 @@ cube_face:
 	cmp.l	#384,d0
 3:	movem.w	4+DU(sp),d0		| (does not touch the flags)
 	movem.w	4+DV(sp),d1
+	rts
+
+| void cube_seam(u8 *to, int rows, u32 x, s32 dx, int odd, const u32 *masks)
+|   Where two faces meet: takes the pixels of masks[x & 7] from the texel to
+|   the left (masks of pixels up to x: to is one texel on) or to the right
+|   of the one with x.  x, dx: 16.16, per row; odd: the first row is one of
+|   those half a texel to the right.
+	.globl	cube_seam
+cube_seam:
+	movem.l	d2-d7/a2-a3,-(sp)
+	movem.l	36(sp),a0/a1
+	movem.l	44(sp),d2-d4/a2
+	move.w	a1,d7
+	subq.w	#1,d7
+	moveq	#-4,d5			| the neighbour: -4, or 4 for the others
+	tst.l	(a2)			| (these have the leftmost pixel)
+	bmi.s	1f
+	moveq	#4,d5
+1:	lsl.w	#2,d4			| 4 pixels less in odd rows
+	moveq	#-1,d6
+	tst.w	d5
+	bmi.s	2f
+	moveq	#0,d6
+2:	move.w	d6,a3			| 1 less with the left one (see to)
+3:	move.l	d2,d0
+	swap	d0
+	sub.w	d4,d0
+	eor.w	#4,d4
+	add.l	d3,d2
+	moveq	#7,d1
+	and.w	d0,d1
+	asr.w	#3,d0
+	add.w	a3,d0
+	cmp.w	#39,d0
+	bcc.s	4f
+	add.w	d1,d1
+	add.w	d1,d1
+	move.l	0(a2,d1.w),d1
+	add.w	d0,d0
+	add.w	d0,d0
+	lea	0(a0,d0.w),a1
+	move.l	(a1),d0
+	move.l	0(a1,d5.w),d6
+	eor.l	d0,d6
+	and.l	d1,d6
+	eor.l	d6,d0
+	move.l	d0,(a1)
+4:	lea	160(a0),a0
+	dbra	d7,3b
+	movem.l	(sp)+,d2-d7/a2-a3
 	rts

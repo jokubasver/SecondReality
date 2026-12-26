@@ -288,7 +288,8 @@ static void draw_b(void)
 }
 
 /* ---------------------------------------------------------------- palette */
-static u8 base[8][3];            /* colours of indices 0..7 (unfaded) */
+static u8 base[8][3];            /* colours of indices 0..7 (unfaded, 6 bits) */
+static u8 base_new;              /* they have changed */
 static int base_fade = 64;
 static s16 with_b;               /* object B is there */
 
@@ -299,21 +300,22 @@ static void make_palette(int b)
     static u16 bits[3][80];
     static s16 quarter[8][3];
     static u16 plain[8];
-    static s16 fade = -1, red = -1, coded = 0;
+    static s16 fade = -1, coded = 0;
     u16 *cp = scr[b].col;
     int k, s, c;
-    if (fade != base_fade || red != base[1][0] || coded != with_b) {
+    if (fade != base_fade || base_new || coded != with_b) {
         fade = base_fade;
         coded = with_b;
-        red = base[1][0];               /* (changes with the others) */
-        for (c = 0; c < 3; c++)
-            for (k = 0; k < 80; k++)
-                bits[c][k] = (k > 63 ? 15 : k >> 2) << (8 - 4 * c);
+        base_new = 0;
+        if (!bits[0][79])
+            for (c = 0; c < 3; c++)
+                for (k = 0; k < 80; k++)
+                    bits[c][k] = (k > 63 ? 15 : (k * 61 + 128) >> 8) << (8 - 4 * c);
         for (k = 0; k < 8; k++) {
             const u8 *rgb = base[with_b && (k & 2) ? k ^ 4 : k];
             u16 col = 0;
             for (c = 0; c < 3; c++) {
-                col = col << 4 | (u16)mulu16(rgb[c], base_fade) >> 8;
+                col = col << 4 | (mulu16(mulu16(rgb[c], base_fade), 61) + 8192) >> 14;
                 quarter[k][c] = (rgb[c] >> 2) * 2;
             }
             plain[k] = col;
@@ -465,7 +467,7 @@ static void show_plate(u32 *c0, int y)
     if (n > H - top) n = H - top;
     for (i = 0; i < 4; i++)
         *c++ = CMOVE(R_COLOR00 + i * 2, scr[0].col[i * 2]);
-    c = plane_pointers(c, (u32)plate, 2);
+    c = plane_pointers(c, (u32)plate + row[0] * 2 * BPR, 2);
     for (i = 0; i < n; i++) {
         int l = LINE0 + top + i;
         s16 mod = (i == n - 1 ? 0 : (row[i + 1] - row[i]) * 2 * BPR) - BPR;
@@ -475,7 +477,7 @@ static void show_plate(u32 *c0, int y)
         *c++ = CMOVE(R_BPL1MOD, mod);
         *c++ = CMOVE(R_BPL2MOD, mod);
     }
-    if (LINE0 + top + n <= 256) *c++ = CWAIT_PAL;
+    if (LINE0 + top + n == 256) *c++ = CWAIT_PAL;
     *c++ = CWAIT((LINE0 + top + n) & 0xff, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     *c++ = CEND;
@@ -500,6 +502,7 @@ static void plate_bounce(void)
         base[i][2] = plate_pal[(i & 3) * 3 + 2];
     }
     base_fade = 64;
+    base_new = 1;
     make_palette(0);
     t70_0 = k_frames;
     while (!done && !k_exit()) {
@@ -594,7 +597,7 @@ static void step(void)
                 memset(d + STRIDE, 0, 2 * BPR);
             }
             if (frame == 786)
-                for (i = 0; i < 8; i++) {
+                for (base_new = 1, i = 0; i < 8; i++) {
                     base[i][0] = (i & 1 ? 10 : 0) + (i & 2 ? 30 : 0) + (i & 4 ? 20 : 0);
                     base[i][1] = 0;
                     base[i][2] = 0;
@@ -685,6 +688,7 @@ void part_main(void)
         base[i][1] = src[(i & 3) * 3 + 1];
         base[i][2] = src[(i & 3) * 3 + 2];
     }
+    base_new = 1;
     bq_start();
     t0 = k_frames;
     for (n = b = 0; frame < 7000 && !k_exit(); n++, b = b == 2 ? 0 : b + 1) {

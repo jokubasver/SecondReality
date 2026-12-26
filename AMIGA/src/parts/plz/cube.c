@@ -5,11 +5,12 @@
  *
  * Amiga version: the flight is prepared (gendata.py).  The blitter draws and
  * fills the cube's outlines in bitplanes 2 and 4 (which of the up to three
- * faces), a row for two lines.  Bitplanes 1, 3 and 5 hold the shade from the
- * texture in rows of 3 lines: texels of 8 pixels, the left and right half
- * rounded in opposite ways, and every other row half a texel to the side.
+ * faces).  Bitplanes 1, 3 and 5 hold the shade from the texture: texels of 8
+ * pixels, the left and right half rounded in opposite ways, and every other
+ * row half a texel to the side.  Both have rows of 3 lines.
  * Where there is no face all shades are black, so texels may stick out of the
- * outlines and nothing there needs clearing.
+ * outlines and nothing there needs clearing.  Where two faces meet, the texel
+ * is put together from both.
  * The CPU copies texels that have their pixels for each plane side by side;
  * the blitter collects the planes from them.  Three pictures and a queue of
  * blits run by the blitter's interrupt keep both busy.
@@ -22,7 +23,6 @@
 #define LINE0 0x48
 #define CROWS 66                        /* rows of texels */
 #define NL (CROWS * 3)
-#define NF (NL / 2)                     /* rows of the outlines */
 #define CTOP (LINE0 + 1)
 #define SHADE (40 * CROWS)              /* a plane of texels */
 #define SEG 33                          /* rows collected in one blit */
@@ -36,8 +36,9 @@ struct face {
     s16 rows, width;
 };
 void cube_tex(u32 *dst, const s16 *wave, const u32 *shade);
-void cube_edge(s16 *end, int rows, int x, int u, int v, int dx, int du, int dv, int odd);
+void cube_edge(s16 *end, int rows, s32 x, int u, int v, s32 dx, int du, int dv, int odd);
 void cube_face(const struct face *f);
+void cube_seam(u8 *to, int rows, u32 x, s32 dx, int odd, const u32 *masks);
 
 /* corners, colour */
 static const s8 faces[6][5] = {
@@ -162,44 +163,155 @@ static inline int row_at(int y)
     return (int)(mulu16(y + 1 + 600, 21846) >> 16) - 200;
 }
 
+/* The cube's edges by row, the same for the outlines, the texels of both
+ * faces and the seams between them: x is on the middle lines, moves exactly as
+ * the blitter's line does and belongs to what is left of it. */
+static struct edge {
+    s8 used, up;                        /* up: from corner 1 to corner 0 */
+    s16 lo, hi;                         /* rows */
+    s16 row;                            /* here it is at x (16.16) */
+    s32 x, step;
+} ed[12];
+static s8 faceedge[6][4];
+static struct va_pt vpt[36 * 2];
+static struct va_edge vedge[36];
+
+/* n / d, 16.16 */
+static s32 fdiv(s32 n, s16 d)
+{
+    s16 q = va_div(n, d), r = n - muls16(q, d);
+    return ((s32)q << 16) + ((s32)va_div((s32)r << 15, d) << 1);
+}
+
+/* a line from row to row, on the screen; in e, how it runs */
+static void line(struct edge *e, int x0, int y0, int x1, int y1, int planes)
+{
+    s16 dx = x1 - x0, dy = y1 - y0;
+    if (e) {
+        e->row = y0;
+        e->step = fdiv(dx, dy);
+        /* halves are rounded up if it goes down more than sideways, else a
+         * row's dot is its first one; the other way round to the left */
+        e->x = ((s32)x0 << 16) + (dx >= dy ? 0xff00 : dx > 0 ? 0x8100 : dx > -dy ? 0x7f00 : 0x0080);
+    }
+    if (planes) va_segment(x0, y0, x1, y1, planes);
+}
+
+/* works out the edges and the lines for the outlines */
+static void find_edges(const u8 *code)
+{
+    int i, a, b, c, d, p;
+    va_cpt = vpt;
+    va_coff = 0;
+    va_ce = vedge;
+    for (i = 0; i < 12; i++) {
+        struct edge *e = &ed[i];
+        const u8 *ce = cedges[i];
+        s16 dx, dy, t, x0, x1;
+        s32 x, step;
+        e->used = 0;
+        if (!code[ce[2]] && !code[ce[3]]) continue;
+        c = ce[0];
+        d = ce[1];
+        e->up = py[c] > py[d];
+        if (e->up) {
+            c = d;
+            d = ce[0];
+        }
+        a = row_at(py[c]);
+        b = row_at(py[d]);
+        if (a < 0) a = 0;
+        if (b > CROWS) b = CROWS;
+        if (a >= b) continue;
+        e->used = 1;
+        e->lo = a;
+        e->hi = b;
+        p = code[ce[2]] ^ code[ce[3]];
+        dx = px[d] - px[c];
+        dy = py[d] - py[c];
+        t = 3 * a + 1 - py[c];
+        x0 = px[c] + va_div(muls16(t, dx), dy);
+        if (b - a == 1) {
+            e->row = a;
+            e->x = (s32)x0 << 16;
+            e->step = 0;
+            if (x0 > 319) x0 = 319;
+            if (p && x0 >= 0) va_segment(x0, a, x0, b, p);
+            continue;
+        }
+        x1 = px[c] + va_div(muls16(t + 3 * (b - a), dx), dy);
+        if ((u16)x0 < 320 && (u16)x1 < 320) {
+            line(e, x0, a, x1, b, p);
+            continue;
+        }
+        /* The rows on the screen; what is right of it goes along the border,
+         * so every row keeps its dot: the fill starts there (on the left it
+         * ends with the row anyway) */
+        e->row = a;
+        e->step = step = fdiv(3 * dx, dy);
+        e->x = x = ((s32)px[c] << 16) + fdiv(muls16(t, dx), dy);
+#define RIGHT ((s32)320 << 16)
+        if (dx > 0) {
+            while (a < b && x < 0) x += step, a++;
+        } else {
+            while (a < b && x >= RIGHT) x += step, a++;
+            if (p) va_segment(319, e->lo, 319, a, p);
+        }
+        if (x >= RIGHT && p) va_segment(319, a, 319, b, p);
+        if (a == b || x < 0 || x >= RIGHT) continue;
+        x0 = x >> 16;                   /* first and last one on it */
+        t = a;
+        do x1 = x >> 16, x += step, a++;
+        while (a < b && x >= 0 && x < RIGHT);
+        if (a - 1 > t) line(e, x0, t, x1, a - 1, p);
+        if (!p) continue;
+        va_segment(x1, a - 1, x1, a, p);
+        if (x >= RIGHT) va_segment(319, a, 319, b, p);
+    }
+}
+
+/* an edge's x in a row */
+static s32 edge_x(const struct edge *e, int row)
+{
+    s16 n = row - e->row, m = n < 0 ? -n : n;
+    u32 f = mulu16(m, e->step & 0xffff);
+    return e->x + (muls16(n, e->step >> 16) << 16) + (n < 0 ? -f : f);
+}
+
 /* the texels of a face */
-static int poly(const s8 *f, u8 *to, const u8 *tx0, int *top)
+static int poly(int face, u8 *to, const u8 *tx0, int *top)
 {
     static struct face c;
+    const s8 *f = faces[face];
     int i, r0 = CROWS, r1 = 0, w = 0;
     for (i = 0; i < 4; i++) {
-        int s = i, d = (i + 1) & 3, right = 1, n, a, b;
-        s16 dy, t, dx, du, dv, x, u, v, sx = 0, su = 0, sv = 0;
-        if (py[f[s]] == py[f[d]]) continue;
+        const struct edge *e = &ed[faceedge[face][i]];
+        int s = i, d = (i + 1) & 3, right = 1, a, b;
+        s16 dy, t, du, dv, u, v, su = 0, sv = 0;
+        if (!e->used) continue;
         if (py[f[s]] > py[f[d]]) {
             right = 0;                  /* (all faces turn the same way) */
             s = d;
             d = i;
         }
-        a = row_at(py[f[s]]);
-        b = row_at(py[f[d]]);
-        if (a < 0) a = 0;
-        if (b > CROWS) b = CROWS;
-        n = b - a;
-        if (n <= 0) continue;
+        a = e->lo;
+        b = e->hi;
         if (a < r0) r0 = a;
         if (b > r1) r1 = b;
         dy = py[f[d]] - py[f[s]];
         t = 3 * b - 2 - py[f[s]];       /* from the corner to the last row */
-        dx = px[f[d]] - px[f[s]];
         du = txt[d][0] - txt[s][0];
         dv = txt[d][1] - txt[s][1];
-        x = px[f[s]] * 32 + va_div(muls16(t, dx) << 5, dy);
         u = txt[s][0];
         v = txt[s][1];
         if (du) u += va_div(muls16(t, du), dy);
         if (dv) v += va_div(muls16(t, dv), dy);
         if (dy >= 4) {
-            sx = va_div(muls16(dx, 96), dy);
             if (du) su = va_div(muls16(du, 3), dy);
             if (dv) sv = va_div(muls16(dv, 3), dy);
         }
-        cube_edge(edges[right][b], n, x, u, v, sx, su, sv, (b - 1) & 1);
+        cube_edge(edges[right][b], b - a, edge_x(e, b - 1) << 5, u, v,
+                  e->step << 5, su, sv, (b - 1) & 1);
     }
     if (r1 <= r0) return 0;
     /* the widest row is next to a corner */
@@ -224,24 +336,25 @@ static int poly(const s8 *f, u8 *to, const u8 *tx0, int *top)
     return r1;
 }
 
-/* ---------------------------------------------------------------- outlines */
-/* the borders of the areas of planes 2 and 4 */
-static void outlines(const u8 *code, u8 *buf, const struct va_scr *sc)
+/* The texels on the edge between two faces have the one drawn last on both
+ * sides: the other's part comes from its next texel. */
+static u32 masks[2][8];                 /* pixels up to n; the others */
+
+static void seams(const u8 *order, u8 *to)
 {
-    static struct va_pt pt[24 * 2];
-    static struct va_edge edge[24];
-    int i;
-    va_cpt = pt;
-    va_coff = 0;
-    va_ce = edge;
+    int i, k;
     for (i = 0; i < 12; i++) {
-        const u8 *e = cedges[i];
-        int p = code[e[2]] ^ code[e[3]];
-        if (p) va_clip(px[e[0]], py[e[0]] >> 1, px[e[1]], py[e[1]] >> 1, p, NF);
+        const u8 *ce = cedges[i];
+        const struct edge *e = &ed[i];
+        int c, left;
+        if (!e->used || !order[ce[2]] || !order[ce[3]]) continue;
+        c = order[ce[2]] > order[ce[3]] ? ce[2] : ce[3];
+        for (k = 0; faceedge[c][k] != i; k++) ;
+        /* it is a left edge if it goes up on the way around the face */
+        left = (faces[c][k] == ce[0]) == e->up;
+        cube_seam(to + e->lo * 160 + left * 4, e->hi - e->lo, edge_x(e, e->lo),
+                  e->step, e->lo & 1, masks[!left]);
     }
-    if (va_ce == edge) return;
-    va_setup(80);
-    va_draw(edge, va_ce - edge, pt, buf, sc);
 }
 
 #ifdef CUBEPROF
@@ -283,9 +396,9 @@ void cube_main(void)
     u32 t0;
     for (i = 0; i < 3; i++) {
         scr[i].shade = k_alloc(3 * SHADE);
-        scr[i].face = k_alloc(80 * NF);
+        scr[i].face = k_alloc(80 * CROWS);
         scr[i].used[0].h = scr[i].used[1].h = 0;
-        c = scr[i].cop = k_alloc((64 + CROWS * 15) * 4);
+        c = scr[i].cop = k_alloc((64 + CROWS * 8) * 4);
         *c++ = CMOVE(R_DIWSTRT, 0x2c85);     /* hides the ragged left edge */
         *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
         *c++ = CMOVE(R_DDFSTRT, 0x0038);
@@ -305,13 +418,16 @@ void cube_main(void)
         }
         *c++ = CWAIT(CTOP, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x5200);
-        for (r = 0; r < NL; r++) {
-            int l = CTOP + r;
-            if (l == 256) *c++ = CWAIT_PAL;
+        for (r = 0; r < CROWS; r++) {
+            int l = CTOP + 3 * r;
+            if (l == 256) *c++ = CWAIT_PAL;     /* (r = 61) */
             *c++ = CWAIT(l & 0xff, 0x07);
-            if (r % 3 == 0) *c++ = CMOVE(R_BPLCON1, (r / 3 & 1) ? 0x04 : 0);
-            if (r % 3 != 1) *c++ = CMOVE(R_BPL1MOD, (r % 3) == 2 ? 0 : -40);
-            *c++ = CMOVE(R_BPL2MOD, r & 1 ? 40 : -40);
+            *c++ = CMOVE(R_BPLCON1, r & 1 ? 0x04 : 0);
+            *c++ = CMOVE(R_BPL1MOD, -40);
+            *c++ = CMOVE(R_BPL2MOD, -40);
+            *c++ = CWAIT((l + 2) & 0xff, 0x07);
+            *c++ = CMOVE(R_BPL1MOD, 0);
+            *c++ = CMOVE(R_BPL2MOD, 40);
         }
         *c++ = CWAIT((CTOP + NL) & 0xff, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
@@ -328,6 +444,17 @@ void cube_main(void)
     for (i = 1; i < 4; i++)
         for (j = 0; j < 8; j++)
             cidx[i][j] = (i & 1) << 1 | (i >> 1) << 3 | (j & 1) | (j >> 1 & 1) << 2 | (j >> 2) << 4;
+    for (i = 0; i < 8; i++) {
+        masks[0][i] = (0xff00 >> (i + 1) & 0xff) * 0x01010100;
+        masks[1][i] = ~masks[0][i];
+    }
+    for (i = 0; i < 6; i++)
+        for (j = 0; j < 4; j++)
+            for (r = 0; r < 12; r++)
+                if ((cedges[r][2] == i || cedges[r][3] == i) &&
+                    (cedges[r][0] == faces[i][j] || cedges[r][1] == faces[i][j]) &&
+                    (cedges[r][0] == faces[i][(j + 1) & 3] || cedges[r][1] == faces[i][(j + 1) & 3]))
+                    faceedge[i][j] = r;
     tex = k_alloc(PHASES * 8192);
     make_texture();
     bq_start();
@@ -338,7 +465,7 @@ void cube_main(void)
         int frames, a, r0 = CROWS, r1 = 0, nf = 0;
         const u8 *tx0, *light;
         struct rect box[2], fbox[3];
-        u8 code[6], seen[3];
+        u8 code[6], order[6], seen[3];
         /* until the picture before the last one is on the screen */
         mark(n, 0);
         while (bq_shown < n - 2)
@@ -359,6 +486,7 @@ void cube_main(void)
             const s8 *f = faces[i];
             int e;
             code[i] = 0;
+            order[i] = 0;
             if (!light[i]) continue;                    /* looks away */
             {
                 /* its area on the screen */
@@ -409,29 +537,35 @@ void cube_main(void)
                 if (v->y < u->y) u->y = v->y;
                 if (v->h > u->h) u->h = v->h;
             }
-            u->y >>= 1;
-            u->h = (u->h >> 1) - u->y;
+            u->y = row_at(u->y);
+            u->h = row_at(u->h) - u->y;
             u->x >>= 4;
             u->w = (u->w >> 4) - u->x + 1;
         }
         for (i = 0; i < nf; i++) {
-            const s8 *f = faces[seen[i]];
-            const u16 *k = kcol + (f[4] * 65 + light[seen[i]] - 1) * 8;
-            int l, e;
             code[seen[i]] = i == 0 ? 1 : 4 - i;
+            order[seen[i]] = i + 1;
+        }
+        find_edges(code);
+        for (i = 0; i < nf; i++) {
+            const u16 *k = kcol + (faces[seen[i]][4] * 65 + light[seen[i]] - 1) * 8;
+            int l, e;
             for (e = 0; e < 8; e++)
                 scr[b].col[cidx[code[seen[i]]][e] * 2] = k[e];
-            e = poly(f, chunky[n & 1], tx0, &l);
+            e = poly(seen[i], chunky[n & 1], tx0, &l);
             if (e) {
                 if (l < r0) r0 = l;
                 if (e > r1) r1 = e;
             }
         }
+        if (nf > 1) seams(order, chunky[n & 1]);
         mark(n, 3);
         bq_wait();
         mark(n, 4);
-        if (nf)
-            outlines(code, scr[b].face, &sc);
+        if (va_ce > vedge) {
+            va_setup(80);
+            va_draw(vedge, va_ce - vedge, vpt, scr[b].face, &sc);
+        }
         mark(n, 5);
         finish(n, b, box, r0, r1);
         mark(n, 6);

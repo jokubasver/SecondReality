@@ -2,22 +2,24 @@
 |
 | void plz_rows(const struct rows *r)
 |   struct rows { const u8 *k1, *k2, *l1, *l2; const u16 *palk, *pall;
-|                 u8 *cop; const s16 *tk, *tl; }
-|   Draws every second row, HALF of them.  A cell is
+|                 u8 *cop; const s16 *tk, *tl; int n; }
+|   Draws every second row, n of them.  A cell is
 |     palk[k1[x] + k2[x]] + pall[l1[x] + l2[x]]    (byte offsets)
 |   k1, l1: rows of the first texture, the next row is at + STRIDE1 - 1;
 |   k2 + *tk++, l2 + *tl++: rows of the second one, the next is at + STRIDE2.
-|   cop: first line; a row is two lines (cell x's colour word is at 4x + 6,
-|   after the WAIT and the register word).
+|   cop: first line; a row is two lines (cell x's colour word is at 4x + 10,
+|   after the WAIT, the MOVE to BPL1DAT and the register word).
 
 	.include "plz_sizes.i"
-LSLOT = 172
+LSLOT = 176
 
 	.text
 	.globl	plz_rows
 plz_rows:
 	movem.l	d2-d7/a2-a6,-(sp)
 	move.l	48(sp),a1
+	move.l	36(a1),d3		| n
+	subq.w	#1,d3
 	move.l	32(a1),-(sp)		| tl
 	move.l	28(a1),-(sp)		| tk
 	move.l	(a1)+,a0
@@ -27,7 +29,6 @@ plz_rows:
 	movem.l	(a1),a4-a6
 	move.w	#STRIDE1-41,d2
 	move.l	#STRIDE2,d4
-	moveq	#HALF-1,d3
 .Lrow:	move.l	(sp),a3
 	move.l	d5,a1
 	add.w	(a3)+,a1
@@ -48,8 +49,8 @@ plz_rows:
 	move.b	(a2)+,d0
 	add.b	(a3)+,d0
 	add.w	0(a5,d0.w),d1
-	move.w	d1,(4*x+6)(a6)
-	move.w	d1,(4*x+6+LSLOT)(a6)
+	move.w	d1,(4*x+10)(a6)
+	move.w	d1,(4*x+10+LSLOT)(a6)
 	.set	x,x+1
 	.endr
 	add.w	d2,a0
@@ -97,5 +98,5 @@ plz_rows:
 	rts
 	.endm
 
-	TEX	plz_tex1, 80, STRIDE1
+	TEX	plz_tex1, 16, STRIDE1
 	TEX	plz_tex2, 16, STRIDE2

@@ -158,7 +158,7 @@ static void set_pal(int x)
         int c[3];
         set_col(i, b[0], b[1], b[2]);
         for (k = 0; k < 3; k++)
-            c[k] = t[k] - tb[k] * (31 - x) / 31;
+            if ((c[k] = t[k] - tb[k] * (31 - x) / 31) < 0) c[k] = 0;
         set_col(16 + i, c[0], c[1], c[2]);
     }
 }

@@ -6,22 +6,26 @@
  * colour gradients of the original survive.  The original draws its two
  * plasmas (k and l parameter sets) as a checkerboard of single pixels
  * that the eye blends; here each cell is the average of both.  A row is
- * two lines, the second 4 pixels to the side, which softens the cells.
+ * two lines, the second 4 pixels to the side, which softens the cells (two
+ * sprites in the background's colour cover the ends).
  * The waves come from two textures that hold a row of the plasma next to
  * each other for all its positions (gendata.py).  Each frame redraws every
  * other row in the list on the screen.
  * Palette changes drop the plasma down the screen (its lines in the copper
- * list move) and fade the next one in, timed by the music as before.
+ * list move) and fade the next one in, timed by the music as before.  While
+ * the colours change, whole pictures are drawn into a second list, so that
+ * old and new ones are never on the screen together.
  */
 #include "kernel.h"
 #include "plz_data.h"
 
 #define LINE0 0x48
 #define NLINES 200
-#define LSLOT 172                       /* bytes per copper line */
+#define LSLOT 176                       /* bytes per copper line */
 #define PLINES (4 * HALF)               /* plasma lines */
 #define PTOP 30                         /* top line of the plasma */
-#define HPOS 0x38
+#define HPOS 0x3a
+#define XLEFT 128                       /* sprite position of the left edge */
 #define NCOL 125
 
 struct rows {
@@ -29,19 +33,27 @@ struct rows {
     const u16 *palk, *pall;
     u8 *cop;
     const s16 *tk, *tl;
+    int n;
 };
 void plz_rows(const struct rows *r);
 void plz_tex1(u8 *dst, const u8 *wave, const u16 *off, int cols, int chunks);
 void plz_tex2(u8 *dst, const u8 *wave, const u16 *off, int cols, int chunks);
 void cube_main(void);
 
-static u8 *lines;                       /* the plasma's lines */
+static struct list {
+    u32 *cop, *hdr;                     /* hdr: background, sprites, ... */
+    u8 *lines;                          /* the plasma's lines */
+    int y;                              /* the first one's */
+    u16 bg;                             /* palette colour 0: around it */
+} list[2], *front = &list[0], *back = &list[1];
 static u8 *tex1, *tex2;
 static u16 colk[NCOL], coll[NCOL];      /* half colours for the k and l plasma */
 
-/* plasma parameters (moved every 70 Hz frame by the copper routine) */
-static s16 k1 = 3500, k2 = 2300, k3 = 3900, k4 = 3670;
-static s16 l1 = 1000, l2 = 2000, l3 = 3000, l4 = 4000;
+/* plasma parameters (moved every 70 Hz frame by the copper routine, which
+ * had run for about 72 frames when the first picture came) */
+#define F0 72
+static s16 k1 = 3500 - 3 * F0, k2 = 2300 - 2 * F0, k3 = 3900 + F0, k4 = 3670 + 2 * F0;
+static s16 l1 = 1000 - F0, l2 = 2000 - 2 * F0, l3 = 3000 + 2 * F0, l4 = 4000 + 3 * F0;
 static s16 ik[4], il[4];
 static const s16 inittable[6][8] = {
     {1000, 2000, 3000, 4000, 3500, 2300, 3900, 3670},
@@ -112,9 +124,8 @@ static void tick70(void)
  * (column 2x + 1.5 of the original) */
 static const u8 *row1(int c1, int c2, int y)
 {
-    int R = c2 + y + 320 - 6, b = R >> 3, a = (c1 + 60 + 10 * (8 * b + 4)) >> 4;
-    /* row n of the texture is for a = 5n (mod 256) */
-    return tex1 + mulu16((a * 205) & 255, STRIDE1) + HALF + (-b & 511);
+    int R = c2 + y + 320 - 6, b = R >> 3, a = (c1 + 12 + 2 * (8 * b + 4)) >> 4;
+    return tex1 + mulu16(a & 255, STRIDE1) + HALF + (-b & 511);
 }
 
 static const u8 *row2(int c3, int y)
@@ -122,61 +133,93 @@ static const u8 *row2(int c3, int y)
     return tex2 + mulu16(((c3 + 2 * y + 320 - 6) >> 4) & 255, STRIDE2);
 }
 
-static void draw(int half)
+/* n rows of a half, from its row first on */
+static void draw(struct list *to, int half, int first, int n)
 {
     static struct rows r;
-    int y = 4 * half + 1;
+    int y = 4 * half + 1 + 8 * first;
     r.k1 = row1(k1, k2, y);
     r.k2 = row2(k3, y);
-    r.tk = at2 + (((k4 + y + 72) & 4095) >> 3);
+    r.tk = at2 + (((k4 + y + 24) & 4095) >> 3);
     r.l1 = row1(l1, l2, y);
     r.l2 = row2(l3, y);
-    r.tl = at2 + (((l4 + y + 72) & 4095) >> 3);
+    r.tl = at2 + (((l4 + y + 24) & 4095) >> 3);
     r.palk = colk;
     r.pall = coll;
-    r.cop = lines + 2 * half * LSLOT;
+    r.cop = to->lines + 2 * half * LSLOT + mulu16(first, 4 * LSLOT);
+    r.n = n;
     plz_rows(&r);
 }
 
-/* the plasma's first line on the screen (0..199 are shown) */
-static void place(int y)
+/* the plasma's first line on the screen (0..199 are shown).  The list ends
+ * after 199.  (A line's last MOVEs come so late that the copper is already in
+ * the next one when it gets to its WAIT, also after line 255.) */
+#define NHDR 10
+static void place(struct list *a, int y)
 {
-    static int old = NLINES;
-    int i, l, d = y - old;
-    u8 *p = lines;
-    for (i = 0; i < PLINES; i++, p += LSLOT)
-        *p += d;                        /* the line it waits for */
-    /* after line 255 the copper must wait for its end, after 199 is the end */
-    for (i = 0; i < 2; i++) {
-        l = 255 - LINE0 - old;
-        if (l >= 0 && l < PLINES) *(u32 *)(lines + l * LSLOT + LSLOT - 4) = i ? CWAIT_PAL : CMOVE(0x1fe, 0);
-        l = NLINES - 1 - old;
-        if (l >= 0 && l < PLINES) *(u32 *)(lines + l * LSLOT + LSLOT - 4) = i ? CEND : CMOVE(0x1fe, 0);
-        old = y;
+    int i, l, d = y - a->y;
+    u8 *p = a->lines;
+    if (!d) return;
+    if (y < NLINES) {
+        for (i = 0; i < 2; i++) {
+            l = NLINES - 1 - a->y;
+            if (l >= 0 && l < PLINES) *(u32 *)(a->lines + mulu16(l, LSLOT) + LSLOT - 4) = i ? CEND : CMOVE(0x1fe, 0);
+            a->y = y;
+        }
+        for (i = 0; i < PLINES; i++, p += LSLOT)
+            *p += d;                    /* the line it waits for */
     }
+    a->hdr[NHDR - 1] = y >= NLINES ? CEND : y > 255 - LINE0 ? CWAIT_PAL : CMOVE(0x1fe, 0);
+}
+
+static void mk_list(struct list *a)
+{
+    int i, x;
+    u32 *c = a->cop = k_alloc((5 + NHDR) * 4 + PLINES * LSLOT);
+    *c++ = CMOVE(R_BPLCON0, 0x0200);
+    *c++ = CMOVE(R_BPLCON2, 0x0024);
+    *c++ = CMOVE(R_DIWSTRT, 0x2c71);
+    *c++ = CMOVE(R_DIWSTOP, 0x2cd1);
+    a->hdr = c;
+    *c++ = CMOVE(R_COLOR00, 0xfff);
+    *c++ = CMOVE(R_COLOR17, 0xfff);
+    for (i = 0; i < 2; i++) {           /* on in every line */
+        x = XLEFT + (i ? 320 : 4 - 16);
+        *c++ = CMOVE(R_SPR0POS + i * 8, x >> 1);
+        *c++ = CMOVE(R_SPR0CTL + i * 8, x & 1);
+        *c++ = CMOVE(R_SPR0DATA + i * 8, 0xffff);
+    }
+    /* (the lines are moved while it waits here) */
+    *c++ = CWAIT(LINE0 + PTOP - 1, 0x06);
+    *c++ = CMOVE(0x1fe, 0);
+    a->lines = (u8 *)c;
+    a->y = PTOP;
+    a->bg = 0xfff;
+    for (i = 0; i < PLINES; i++) {
+        *c++ = CWAIT((LINE0 + PTOP + i) & 0xff, HPOS + (i & 1) * 2);
+        *c++ = CMOVE(R_BPL1DAT, 0);     /* (or there are no sprites) */
+        for (x = 0; x < 41; x++)        /* (the last: around the plasma) */
+            *c++ = CMOVE(R_COLOR00, 0xfff);
+        *c++ = CMOVE(0x1fe, 0);
+    }
+    *c = CEND;
+}
+
+/* until the plasma's lines have been on the screen after field f; then they
+ * can be moved */
+static void wait_shown(u32 f)
+{
+    while (k_frames == f || (k_frames == f + 1 &&
+           ((VPOSR & 1) << 8 | VHPOSR >> 8) < LINE0 + NLINES))
+        ;
 }
 
 void part_main(void)
 {
-    u32 *cop, *c, *hdr;
-    int i, x, ttptr = 0, half = 0, shown;
+    int i, ttptr = 0, part = 0, dropped = 0;
     u32 t0, ph = 0;
-    u16 bg = 0xfff;                     /* palette colour 0: around the plasma */
-    cop = c = k_alloc(16 * 4 + PLINES * LSLOT);
-    *c++ = CMOVE(R_BPLCON0, 0x0200);
-    hdr = c;
-    *c++ = CMOVE(R_COLOR00, bg);
-    /* (the lines are moved while it waits here) */
-    *c++ = CWAIT(LINE0 + PTOP - 1, 0x06);
-    lines = (u8 *)c;
-    for (i = 0; i < PLINES; i++) {
-        *c++ = CWAIT((LINE0 + NLINES + i) & 0xff, HPOS + (i & 1) * 2);
-        for (x = 0; x < 41; x++)        /* (the last: around the plasma) */
-            *c++ = CMOVE(R_COLOR00, bg);
-        *c++ = CMOVE(0x1fe, 0);
-    }
-    *c++ = CEND;
-    place(shown = top);
+    for (i = 0; i < 2; i++)
+        mk_list(&list[i]);
     for (i = 0; i < 4; i++) {
         ik[i] = inittable[0][4 + i];
         il[i] = inittable[0][i];
@@ -184,8 +227,7 @@ void part_main(void)
     /* the zoomer ended on white */
     fadesrc = plzpal;
     fadeneg = 1;
-    set_colours();
-    k_set_copper(cop);
+    k_set_copper(front->cop);
     k_waitvbl();
 #ifndef CUBE_ONLY
     tex1 = k_alloc(XROWS1 * STRIDE1);
@@ -221,23 +263,49 @@ void part_main(void)
             ph++;
         }
         if (curpal == 5) break;
-        if (top != shown)
-            place(shown = top);
-        if (newpal) {
+        if (newpal) {                   /* a whole picture in new colours */
+            struct list *a = back;
             newpal = 0;
             set_colours();
-            if (colk[0] + coll[0] != bg) {
-                u8 *p = lines + 41 * 4 + 2;
-                bg = colk[0] + coll[0];
-                *hdr = CMOVE(R_COLOR00, bg);
+            if (a->bg != colk[0] + coll[0]) {
+                u8 *p = a->lines + 42 * 4 + 2;
+                a->bg = colk[0] + coll[0];
+                a->hdr[0] = CMOVE(R_COLOR00, a->bg);
+                a->hdr[1] = CMOVE(R_COLOR17, a->bg);
                 for (i = 0; i < PLINES; i++, p += LSLOT)
-                    *(u16 *)p = bg;
+                    *(u16 *)p = a->bg;
             }
+            if (dropped) {
+                wait_shown(f - 1);
+                place(front, NLINES);
+                dropped = 0;
+            }
+            place(a, PTOP);
+            draw(a, 0, 0, HALF);
+            draw(a, 1, 0, HALF);
+            back = front;
+            front = a;
+            k_set_copper(a->cop);
+            k_waitvbl();
+            part = 0;
+            continue;
         }
-        draw(half);
-        half ^= 1;
+        if (cop_drop && cop_drop <= 64) {
+            if (!dropped) wait_shown(f - 1);
+            dropped = 1;
+            place(front, top);
+            /* a quarter each, so that it falls smoothly; what is left of it */
+            int first = part & 2 ? HALF / 2 : 0, n = (NLINES - top + 3) / 4 - first;
+            if (n > HALF - HALF / 2) n = HALF - HALF / 2;
+            if (n > 0) draw(front, part & 1, first, n);
+            part = (part + 1) & (n > 0 ? 3 : 1);
+            wait_shown(f);
+            continue;
+        }
+        draw(front, part & 1, 0, HALF);
+        part ^= 1;
         /* (a late half is no reason to wait for another frame) */
-        if (k_frames == f || shown != PTOP)
+        if (k_frames == f)
             k_waitvbl();
 #ifdef FPSSTAT
         else
@@ -246,10 +314,13 @@ void part_main(void)
     }
     k_set_copper(k_empty_copper);
     k_waitvbl();
+    SPRCTL(0) = 0;
+    SPRCTL(1) = 0;
 #ifndef CUBE_ONLY
     k_free(tex1);
     k_free(tex2);
 #endif
-    k_free(cop);
+    for (i = 0; i < 2; i++)
+        k_free(list[i].cop);
     cube_main();
 }
