@@ -136,16 +136,18 @@ class Tracks:
             self.of.append(dict(of))
 
 
-def settle(C, area, colour, n, still=15.0, step=30.0, sweeps=25, cap=400):
+def settle(C, area, colour, n, hold=None, still=15.0, step=30.0, sweeps=25, cap=400, tries=16):
     """Tracks once more, over the whole flight: which of the n registers each
     polygon has in each picture.  Tracks decides picture by picture, so where
     there are more colours than registers, polygons change their looks when
     others come.  Here each polygon in turn takes the cheapest way through the
     registers, until none wants another one: errors in colour (squares, CIELAB,
     by area) and, still times as much, changes of the error; step: a change of
-    register."""
+    register.  hold: how long each picture is shown.  Where this ends depends
+    on whose turn it is: the best of some tries."""
     T = len(area)
-    rng = np.random.default_rng(1)
+    if hold is None:
+        hold = np.ones(T)
     reg, free = {}, [-1] * n
     for s in sorted(C.true, key=lambda s: C.span[s]):
         a, b = C.span[s]
@@ -160,42 +162,55 @@ def settle(C, area, colour, n, still=15.0, step=30.0, sweeps=25, cap=400):
     for k, ts in seen.items():
         for u in np.split(ts, np.nonzero(np.diff(ts) != 1)[0] + 1):
             L = lab(np.array([colour(k, t) for t in u])) * np.array([3 ** .5, 1, 1])
-            w = np.array([min(area[t][k] + 1, cap) for t in u], float)
+            w = np.array([min(area[t][k] + 1, cap) * hold[t] for t in u], float)
             r = np.array([reg[C.of[t][k]] for t in u])
             runs.append((k, u, L, w))
             way.append(r)
             W[u, r] += w
             S[u, r] += w[:, None] * L
-    for _ in range(sweeps):
-        changed = 0
-        for i in rng.permutation(len(runs)):
-            k, u, L, w = runs[i]
-            r = way[i]
-            W[u, r] -= w
-            S[u, r] -= w[:, None] * L
-            W[u] = np.where(W[u] < 1e-6, 0, W[u])
-            w1 = w[:, None]
-            # how wrong its colour is in each register, and what joining costs all
-            e = (S[u] + (w1 * L)[:, None]) / (W[u] + w1)[..., None] - L[:, None]
-            m = np.where(W[u][..., None] > 0, S[u] / np.maximum(W[u], 1e-9)[..., None], L[:, None])
-            c = w1 * W[u] / (w1 + W[u]) * ((L[:, None] - m) ** 2).sum(2)
-            sums, back = c[0].copy(), []
-            for j in range(1, len(u)):
-                a = min(w[j], w[j - 1])
-                q = sums[:, None] + ((e[j][None] - e[j - 1][:, None]) ** 2).sum(2) * a * still + step * a * (1 - np.eye(n))
-                b = q.argmin(0)
-                back.append(b)
-                sums = q[b, np.arange(n)] + c[j]
-            o = [int(sums.argmin())]
-            for b in reversed(back):
-                o.append(int(b[o[-1]]))
-            new = np.array(o[::-1])
-            changed += (new != r).any()
-            way[i] = new
-            W[u, new] += w
-            S[u, new] += w[:, None] * L
-        if not changed:
-            break
+    first, best = (way, W, S), None
+    for seed in range(tries):
+        rng = np.random.default_rng(seed)
+        way, W, S = list(first[0]), first[1].copy(), first[2].copy()
+        for _ in range(sweeps):
+            changed = 0
+            for i in rng.permutation(len(runs)):
+                k, u, L, w = runs[i]
+                r = way[i]
+                W[u, r] -= w
+                S[u, r] -= w[:, None] * L
+                W[u] = np.where(W[u] < 1e-6, 0, W[u])
+                w1 = w[:, None]
+                # how wrong its colour is in each register, and what joining costs all
+                e = (S[u] + (w1 * L)[:, None]) / (W[u] + w1)[..., None] - L[:, None]
+                m = np.where(W[u][..., None] > 0, S[u] / np.maximum(W[u], 1e-9)[..., None], L[:, None])
+                c = w1 * W[u] / (w1 + W[u]) * ((L[:, None] - m) ** 2).sum(2)
+                sums, back = c[0].copy(), []
+                for j in range(1, len(u)):
+                    a = min(w[j], w[j - 1])
+                    q = sums[:, None] + ((e[j][None] - e[j - 1][:, None]) ** 2).sum(2) * a * still + step * a * (1 - np.eye(n))
+                    b = q.argmin(0)
+                    back.append(b)
+                    sums = q[b, np.arange(n)] + c[j]
+                o = [int(sums.argmin())]
+                for b in reversed(back):
+                    o.append(int(b[o[-1]]))
+                new = np.array(o[::-1])
+                changed += (new != r).any()
+                way[i] = new
+                W[u, new] += w
+                S[u, new] += w[:, None] * L
+            if not changed:
+                break
+        # what it comes to
+        cost = 0
+        for (k, u, L, w), r in zip(runs, way):
+            e = S[u, r] / W[u, r][:, None] - L
+            a = np.minimum(w[1:], w[:-1])
+            cost += (w * (e ** 2).sum(1)).sum() + (a * still * (np.diff(e, axis=0) ** 2).sum(1)).sum() + step * a[r[1:] != r[:-1]].sum()
+        if best is None or cost < best[0]:
+            best = cost, way
+    way = best[1]
     # a track: a register for as long as a polygon stays in it
     of = [{} for _ in range(T)]
     for (k, u, L, w), r in zip(runs, way):
@@ -890,7 +905,7 @@ def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, whole=Non
         beside.append(b)
     C = Tracks(area, lambda k, t: shade[t][k], (1 << planes) - 1, beside, **kw)
     if whole is not None:
-        settle(C, area, lambda k, t: shade[t][k], (1 << planes) - 1, **whole)
+        settle(C, area, lambda k, t: shade[t][k], (1 << planes) - 1, np.diff(list(time) + [time[-1] + 1]), **whole)
     E = [outlines(m, want[t], [C.of[t].get(k, -1) for k in ids[t]]) for t, m in enumerate(maps)]
     code = codes(C.span, E, planes, exe)
     pal = [{} for _ in frames]

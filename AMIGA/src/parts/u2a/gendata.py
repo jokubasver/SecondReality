@@ -12,7 +12,7 @@ import gfxconv, horizon, planarmap, vecanim, visu, visu2c
 out = sys.argv[1]
 SMALL = 216                     # first field with a picture
 visu2c.convert('U2A', 'u2a', out)
-vecanim.build('U2A', 'u2a', out, 7, 5, 3, {1: 1e9}, last=SMALL, come=(1, .25), go=(1, .2), whole={})
+vecanim.build('U2A', 'u2a', out, 7, 5, 3, {1: 36000, 2: 1e9}, last=SMALL, come=(1, .25), go=(1, .2), whole={})
 
 H = gfxconv.Header('u2a_bg.h')
 

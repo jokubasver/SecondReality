@@ -9,8 +9,11 @@ u2a_main.c, u2e_main.c, u2a_img.c
     the VISU engine by itself: polygons to polys.txt, pictures
       gcc -O1 -I tools/host -I src/common -I build/gen \
         tools/host/u2e_main.c tools/host/xform.c -o /tmp/vis
-musplay.c, muscheck.sh
+musplay.c, muscheck.py, muscheck.sh
     the music player and mixer of the kernel (the real 68000 code) in
     qemu-m68k with a model of Paula: writes the samples every channel plays,
     to compare with tools/ringmix.py.  Needs qemu-user and the m68k libc.
       tools/host/muscheck.sh out.bin mus1_0
+    muscheck.py does all of it and compares every sample of the rings (the
+    demo has to be built before):
+      python3 tools/host/muscheck.py 1 0 build/music/mus1_0.smp build/music/mus1_0.str

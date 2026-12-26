@@ -103,7 +103,7 @@ sync calls (`dis_musplus`, `dis_sync`, frame counters) are kept.
 - More than 4 voices (`tools/ringmix.py`, `src/kernel/mixer.c`,
   `mixasm.S`): up to four more voices are mixed, as many as the part on the
   screen leaves the CPU time for (`MIX0` and `MIX1` in `tools/manifest.py`:
-  how many, and percent of the CPU; 12 % in the busiest parts).  A
+  how many, and percent of the CPU; at most 8 to 12 % in the busiest parts).  A
   Paula channel then loops over a 1 KB ring into which the CPU writes, every
   music tick, exactly the samples Paula plays in the next one: the tick timer
   and Paula run from the same clock, so that number is known when building.
@@ -141,21 +141,21 @@ Everything is timed by the music like the original; effects that ran at
 |   | part | Amiga version |
 |---|------|---------------|
 | 01 | ALKU | horizon pictures and the scrolling texts, 50 fps |
-| 02 | U2A | vector animation: outlines and shades worked out when building, played with blitter lines and one fill per plane; 50 fps |
+| 02 | U2A | vector animation: outlines and shades worked out when building, played with blitter lines and one fill per plane; 45-50 fps |
 | 03 | PAM | the explosion: 39 pictures, each with its own 15 colours, unpacked before; every one is shown, in time with the original |
 | 04 | BEGLOGO | title picture from white; stays until music 1 is at the right place |
 | 05 | GLENZ | bars closing over the title, plate, glenz vectors (blitter XOR fill, blits queued by interrupt); 50 fps with one object, 25 with both |
 | 06 | TUNNELI | dot tunnel, code made for each ring size and pixel position (while the first rings are far away): about 47 fps |
-| 07 | TECHNO | rings, interference circles, beat columns, bars made of one line by the copper with a trail of three earlier pictures, the troll; 50 fps |
+| 07 | TECHNO | rings, interference circles, beat columns, bars made of one line by the copper with a trail of three earlier pictures (pushed out to the side by hardware scrolling), the troll; 50 fps |
 | 08 | PANICEND | the dot and the fade |
 | 09 | MNTSCRL | text lighting up the landscape, code for each cell; 50 fps |
 | 10 | LNS&ZOOM | reveal, lens (2x2 cells, 25 fps), rotozoomer (4x5 cells collected by the blitter, 50 fps) |
-| 11 | PLZPART | copper plasma in 12 bit colour, three palettes (almost 50 fps), textured plasma cube (25-34 fps) |
-| 12 | MINVBALL | 512 bouncing balls with shadows, copper floor; 25 fps |
+| 11 | PLZPART | copper plasma in 12 bit colour, three palettes (45 fps, half of the cells each time), textured plasma cube (22-25 fps) |
+| 12 | MINVBALL | 512 bouncing balls with shadows; the floor's greys by the copper, mixed by a grain in a plane of its own; 25 fps |
 | 13 | RAYSCRL | sword reflections as colours of their own, only changed pixels are drawn, on the original's pace |
-| 14 | 3DSINFLD | voxel waves: copper chunky, half of the columns in each frame; 50 fps |
+| 14 | 3DSINFLD | voxel waves: copper chunky, half of the columns in each frame; 48-50 fps |
 | 15 | JPLOGO | the picture at 13 widths, copper modulos do the bounce, sprites the outline; 50 fps |
-| 16 | U2E | vector animation: the city, key frames closer together where straight motion between them would be wrong; 17-25 fps, mostly 25 |
+| 16 | U2E | vector animation in 32 colours: the city, exactly the original's polygons in every picture; 21-25 fps |
 | 17 | ENDLOGO | Future Crew picture |
 | 18 | CRED | the 21 credit screens, hardware scrolling; 50 fps |
 | 19 | ENDSCRL | hires 2 plane end scroller, 50 fps |
