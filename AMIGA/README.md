@@ -68,7 +68,7 @@ Options (both off by default, set in the WHDLoad window or as tooltypes):
   Data that the custom chips read has to stay in chip memory: mark it with
   `chip=True` (`gfxconv.Header.array`) or `CHIPDATA`, or use `k_alloc`.
 
-Release files are in `dist/`.
+Release files are in `dist/`; the `_scenes` disks are the `SCENES=1` build.
 
 ## Structure
 

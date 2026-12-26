@@ -106,9 +106,9 @@ const void *k_scene_list(const void *part)
     *c++ = CMOVE(R_DDFSTOP, 0x00d0);
     *c++ = CMOVE(R_BPLCON1, 0);
     *c++ = CMOVE(R_BPL1MOD, 0);
+    *c++ = CWAIT(TOP - 2, 0x07);            /* (later than an interrupt sets these: ALKU) */
     *c++ = CMOVE(R_BPL1PTH, (u32)line >> 16);
     *c++ = CMOVE(R_BPL1PTH + 2, (u32)line & 0xffff);
-    *c++ = CWAIT(TOP - 2, 0x07);            /* (later than the interrupt sets colours) */
     *c++ = CMOVE(R_COLOR00 + 2, 0xff0);
     *c++ = CMOVE(R_BPLCON0, 0x1200);
     *c++ = CWAIT(TOP + ROWS, 0x07);

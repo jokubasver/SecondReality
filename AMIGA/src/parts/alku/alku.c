@@ -30,6 +30,10 @@ static volatile int mode;            /* 0 intro, 1 picture */
 
 static const u8 black[96 * 3];
 
+#ifdef SCENES
+static u16 *pic_ptr;                    /* in the copper list */
+#endif
+
 static void vbl(void)
 {
     int i;
@@ -49,7 +53,12 @@ static void vbl(void)
         X = vb_sx + 16;
         int pw = ((X + 15) >> 4) - 1, d = 16 * pw + 16 - X;
         u32 off = pw * 2;
+#ifdef SCENES
+        pic_ptr[0] = ((u32)pic_plane0 + off) >> 16;     /* (the scene's line uses plane 0) */
+        pic_ptr[2] = (u32)pic_plane0 + off;
+#else
         BPLPT(0) = (u32)pic_plane0 + off;
+#endif
         BPLPT(1) = (u32)pic_plane1 + off;
         BPLPT(2) = (u32)pic_plane2 + off;
         BPLPT(3) = (u32)pic_plane3 + off;
@@ -74,6 +83,11 @@ static void build_copper_pic(void)
     *c++ = CMOVE(R_BPL2MOD, BPR - 42);
     *c++ = CMOVE(R_BPLCON2, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
+#ifdef SCENES
+    pic_ptr = (u16 *)c + 1;
+    *c++ = CMOVE(R_BPL1PTH, 0);
+    *c++ = CMOVE(R_BPL1PTH + 2, 0);
+#endif
     *c++ = CWAIT(PIC_LINE, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x5200);
     *c++ = CWAIT(PIC_LINE + PIC_H, 0x07);
