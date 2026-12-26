@@ -1,11 +1,17 @@
 /*
  * PAM - the planet explosion (original PAM/OUTTAA.C, Wildfire).
- * 40 animation frames (from PRAX4.FLI) over the horizon, with white
- * flashes done by fading the palette towards white.
+ * 39 pictures (from PRAX4.FLI) over the horizon, with white flashes done
+ * by fading the palette towards white.
  *
- * Each frame is a band of rows in 4 bitplanes (16 explosion colours, 0 =
- * see-through).  Frames are unpacked progressively while playing and
- * composited over the background with the blitter; plane 5 is the mask.
+ * Each picture is the rectangle that differs from the background, in 4
+ * bitplanes with 15 colours of its own (0 = the background shows).  They
+ * are unpacked while U2A's last picture, the empty horizon, is still
+ * there; the vertical blank puts them over the background with the blitter,
+ * so that the steps come in time even when the unpacking is not done.
+ * Plane 5 is the mask.
+ *
+ * There is no room for all of them at once: the first ones, which are
+ * small, lie where the last one goes when they have been shown.
  */
 #include "kernel.h"
 #include "pam_data.h"
@@ -13,33 +19,43 @@
 #define H 200
 #define PL (40 * H)
 #define LINE0 0x48
+#define N 39                                /* (the 40th would be in time for almost pure white) */
+#define STEPS 45
+
+extern volatile u8 k_mixing;
 
 static u8 *buf[2];
-static u8 *bands;
+static u8 *bg, *pic[N];
 static u32 *cop[2];
-static u16 colors[32];
-static volatile int fade_level = 63;
-static int prev_r0[2], prev_n[2];
+static u16 *colp[2];
+static volatile int decoded, step, busy;
+static int cur;
+static u32 t0;
 
-static const int wfade[46] = {
-    63, 63, 32, 16, 8, 4, 2, 1, 0, 0,
+/* how white it is at each step */
+static const u8 wfade[STEPS + 1] = {
+    63, 32, 16, 8, 4, 2, 1, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 2, 4, 6, 9, 14, 20, 28, 37, 46,
     56, 63, 63, 63, 63, 63
 };
+static const u8 white[48] = {
+    63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,
+    63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63 };
 
-static void vbl(void)
+/* picture 0 .. N - 1 (-1 = none), level 0 = as it is .. 63 = white */
+static void set_colours(int b, int k, int level)
 {
+    u16 c[32], *d = colp[b] + 1;
     int i;
-    static const u8 white[96] = {
-        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,
-        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,
-        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,
-        63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63 };
-    k_fade_pal(pam_pal, white, colors, 32, fade_level);
-    for (i = 0; i < 32; i++)
-        COLOR(i) = colors[i];
+    k_fade_pal(pam_pal, white, c, 16, level);
+    if (k >= 0)
+        k_fade_pal(pam_pals + k * 48, white, c + 16, 16, level);
+    else
+        for (i = 16; i < 32; i++) c[i] = c[0];
+    for (i = 0; i < 32; i++, d += 2)
+        *d = c[i];
 }
 
 static void build_copper(int b)
@@ -53,7 +69,11 @@ static void build_copper(int b)
     *c++ = CMOVE(R_BPL1MOD, 0);
     *c++ = CMOVE(R_BPL2MOD, 0);
     *c++ = CMOVE(R_BPLCON1, 0);
+    *c++ = CMOVE(R_BPLCON2, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
+    colp[b] = (u16 *)c;
+    for (i = 0; i < 32; i++)
+        *c++ = CMOVE(R_COLOR00 + i * 2, 0);
     for (i = 0; i < 5; i++) {
         u32 a = (u32)buf[b] + i * PL;
         *c++ = CMOVE(R_BPL1PTH + i * 4, a >> 16);
@@ -61,117 +81,150 @@ static void build_copper(int b)
     }
     *c++ = CWAIT(LINE0, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x5200);
-    *c++ = CWAIT(0xff, 0xde);              /* past line 255 */
+    *c++ = CWAIT_PAL;
     *c++ = CWAIT((LINE0 + H) & 0xff, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     *c++ = CEND;
 }
 
-static const u8 *const bgp[4] = { pam_bg0, pam_bg1, pam_bg2, pam_bg3 };
-
-static void restore_rows(int b, int r0, int n)
-{
-    int p;
-    if (n <= 0) return;
-    for (p = 0; p < 4; p++)
-        k_blit_copy(bgp[p] + r0 * 40, 0, buf[b] + p * PL + r0 * 40, 0, 20, n, 0);
-    k_blit_clear(buf[b] + 4 * PL + r0 * 40, 0, 20, n);
-}
-
+/* Puts picture k over the background.  It covers all of the one before. */
 static void compose(int b, int k)
 {
-    const u16 *ix = pam_index + k * 6;
-    u32 off = ((u32)ix[2] << 16) | ix[3];
-    int r0 = ix[4], n = ix[5], p;
-    const u8 *band = bands + off;
-    u8 *mask = buf[b] + 4 * PL + r0 * 40;
-    restore_rows(b, prev_r0[b], prev_n[b]);
-    prev_r0[b] = r0;
-    prev_n[b] = n;
-    if (n <= 0) return;
+    const u16 *ix = pam_index + k * 8;
+    const u8 *s = pic[k];
+    int n = ix[5], w = ix[7], p;
+    u16 size = (n << 6) | w, mod = 40 - 2 * w;
+    u32 pl = (u32)n * w * 2, off = ix[4] * 40 + ix[6] * 2;
+    u8 *mask = buf[b] + 4 * PL + off;
     /* mask = p0 | p1 | p2 | p3 */
     k_wait_blitter();
-    BLTCON0 = 0x0ffe;                  /* A|B|C -> D */
-    BLTCON1 = 0;
     BLTAFWM = BLTALWM = 0xffff;
-    BLTAPT = (u32)band;
-    BLTBPT = (u32)(band + n * 40);
-    BLTCPT = (u32)(band + 2 * n * 40);
+    BLTCON0 = 0x0ffe;
+    BLTCON1 = 0;
+    BLTAMOD = BLTBMOD = BLTCMOD = 0;
+    BLTDMOD = mod;
+    BLTAPT = (u32)s;
+    BLTBPT = (u32)(s + pl);
+    BLTCPT = (u32)(s + 2 * pl);
     BLTDPT = (u32)mask;
-    BLTAMOD = BLTBMOD = BLTCMOD = BLTDMOD = 0;
-    BLTSIZE = (n << 6) | 20;
-    k_blit_or(band + 3 * n * 40, 0, mask, 0, 20, n, 0);
+    BLTSIZE = size;
+    k_wait_blitter();
+    BLTCON0 = 0x0dfc;                       /* A | B */
+    BLTAMOD = 0;
+    BLTBMOD = mod;
+    BLTAPT = (u32)(s + 3 * pl);
+    BLTBPT = (u32)mask;
+    BLTDPT = (u32)mask;
+    BLTSIZE = size;
     /* planes: explosion | (background & ~mask) */
     for (p = 0; p < 4; p++) {
-        u8 *d = buf[b] + p * PL + r0 * 40;
         k_wait_blitter();
         BLTCON0 = 0x0ff4;
-        BLTCON1 = 0;
-        BLTAPT = (u32)(band + p * n * 40);
-        BLTBPT = (u32)(bgp[p] + r0 * 40);
+        BLTCMOD = mod;
+        BLTAPT = (u32)(s + p * pl);
+        BLTBPT = (u32)(bg + p * PL + off);
         BLTCPT = (u32)mask;
-        BLTDPT = (u32)d;
-        BLTAMOD = BLTBMOD = BLTCMOD = BLTDMOD = 0;
-        BLTSIZE = (n << 6) | 20;
+        BLTDPT = (u32)(buf[b] + p * PL + off);
+        BLTSIZE = size;
     }
     k_wait_blitter();
+}
+
+/* a new step every 4 VGA frames */
+static void vbl(void)
+{
+    int f, b;
+    if (busy || k_mixing || step >= STEPS)
+        return;
+    f = (k_frames - t0) * 70 / (50 * 4) + 1;
+    if (f <= step)
+        return;
+    busy = 1;
+    if (f > step + 1)
+        f = step + 1;                       /* late: none is left out */
+    b = cur ^ 1;
+    k_set_ipl(1);                           /* (the music goes on) */
+    if (f <= N) {
+        if (f > decoded) {
+            busy = 0;                       /* not unpacked yet */
+            return;
+        }
+        if (pic[f - 1])
+            compose(b, f - 1);
+    }
+    set_colours(b, f <= N ? f - 1 : N - 1, wfade[f]);
+    k_set_copper(cop[b]);
+    cur = b;
+    step = f;
+    busy = 0;
+}
+
+static u32 size(int k)
+{
+    const u16 *ix = pam_index + k * 8;
+    return (u32)ix[5] * ix[7] * 8 + 32;     /* (the unpacker may write a little more) */
+}
+
+static int first;                           /* the first picture with its own place */
+
+/* a place for every picture, the large ones first */
+static void places(void)
+{
+    u32 at = 0, last = size(N - 1);
+    int k;
+    pic[N - 1] = k_alloc(last);
+    for (k = 0; at + size(k) <= last; k++) {
+        pic[k] = pic[N - 1] + at;
+        at += size(k);
+    }
+    first = k;
+    for (k = N - 2; k >= first; k--)
+        pic[k] = k_mem_free_largest() >= size(k) ? k_alloc(size(k)) : 0;
+}
+
+/* returns 0 if there is nothing to do */
+static int unpack_next(void)
+{
+    const u16 *ix = pam_index + decoded * 8;
+    if (decoded == N || (decoded == N - 1 && step <= first))
+        return 0;
+    if (pic[decoded])
+        k_unpack(pam_packed + (((u32)ix[0] << 16) | ix[1]), pic[decoded]);
+    decoded++;
+    return 1;
 }
 
 void part_main(void)
 {
-    int f = 0, decoded = 0, shown = 0, cur = 0, b;
-    u32 t0;
-    buf[0] = k_alloc(PL * 5);
-    buf[1] = k_alloc(PL * 5);
-    cop[0] = k_alloc(40 * 4);
-    cop[1] = k_alloc(40 * 4);
+    int p, b;
+    bg = k_alloc(PL * 4 + 64);
+    k_unpack(pam_bg, bg);
     for (b = 0; b < 2; b++) {
-        restore_rows(b, 0, H);
+        buf[b] = k_alloc(PL * 5);
+        cop[b] = k_alloc(60 * 4);
+        for (p = 0; p < 4; p++)
+            k_blit_copy(bg + p * PL, 0, buf[b] + p * PL, 0, 20, H, 0);
         build_copper(b);
+        set_colours(b, -1, 0);
     }
     k_wait_blitter();
-    fade_level = 0;
-    k_vbl_hook = vbl;
     k_set_copper(cop[0]);
-    bands = k_alloc(PAM_BANDS_SIZE + 64);
+    places();
 
-    /* original: wait for dis_sync() >= 10, then a new step every 4 VGA frames */
     while (k_mus_sync() < 10 && !k_exit()) {
-        if (decoded < 40) {
-            const u16 *ix = pam_index + decoded * 6;
-            if (ix[5])
-                k_unpack(pam_packed + (((u32)ix[0] << 16) | ix[1]), bands + (((u32)ix[2] << 16) | ix[3]));
-            decoded++;
-        } else
+        if (!unpack_next())
             k_waitvbl();
     }
     t0 = k_frames;
-    while (!k_exit() && f < 45) {
-        int step = (k_frames - t0) * 70 / (50 * 4) + 1;
-        if (step > f) {
-            f = step > 45 ? 45 : step;
-            fade_level = wfade[f];
-            if (f <= 40 && f - 1 >= shown && f - 1 < decoded) {
-                cur ^= 1;
-                compose(cur, f - 1);
-                k_set_copper(cop[cur]);
-                shown = f;
-            }
-        }
-        if (decoded < 40) {
-            const u16 *ix = pam_index + decoded * 6;
-            if (ix[5])
-                k_unpack(pam_packed + (((u32)ix[0] << 16) | ix[1]), bands + (((u32)ix[2] << 16) | ix[3]));
-            decoded++;
-        } else
+    k_vbl_hook = vbl;
+    while (!k_exit() && step < STEPS) {
+        if (!unpack_next())
             k_waitvbl();
     }
-    /* end on white */
-    fade_level = 63;
-    k_waitvbl();
     k_vbl_hook = NULL;
+    /* end on white */
     {
-        static u32 white[4] CHIPDATA = { CMOVE(R_BPLCON0, 0x0200), CMOVE(R_COLOR00, 0xfff), CEND, CEND };
-        k_set_copper(white);
+        static u32 end[4] CHIPDATA = { CMOVE(R_BPLCON0, 0x0200), CMOVE(R_COLOR00, 0xfff), CEND, CEND };
+        k_set_copper(end);
     }
 }

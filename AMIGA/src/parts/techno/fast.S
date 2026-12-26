@@ -107,10 +107,43 @@ circ_lines:
 	move.w	2(a2,d1.w),d2		| and of the next one
 	move.w	d2,d5
 	sub.w	d4,d5
-	add.w	#84-42,d5
+	add.w	#68-42,d5		| (BB, techno.c)
 	move.w	d5,4(a0)
 	move.w	d2,d4
 	lea	12(a0),a0
 	dbra	d6,1b
 	movem.l	(sp)+,d2-d6/a2
+	rts
+
+| void circ_rows(const u8 *src, u8 *dst, int half, int n, const u8 *mirrored)
+|   n > 0 rows of half (even) bytes, each followed by its mirror image
+	.globl	circ_rows
+circ_rows:
+	movem.l	d2-d3/a2-a4,-(sp)
+	move.l	24(sp),a0
+	move.l	28(sp),a1
+	move.l	32(sp),d2
+	move.l	36(sp),d3
+	move.l	40(sp),a2
+	lsr.w	#1,d2
+	subq.w	#1,d2
+	subq.w	#1,d3
+	moveq	#0,d0
+1:	move.w	d2,d1
+	lea	4(a1),a3
+	add.w	d2,a3
+	add.w	d2,a3
+	add.w	d2,a3
+	add.w	d2,a3			| the end of the row
+	move.l	a3,a4
+2:	move.b	(a0)+,d0
+	move.b	d0,(a1)+
+	move.b	0(a2,d0.w),-(a3)
+	move.b	(a0)+,d0
+	move.b	d0,(a1)+
+	move.b	0(a2,d0.w),-(a3)
+	dbra	d1,2b
+	move.l	a4,a1
+	dbra	d3,1b
+	movem.l	(sp)+,d2-d3/a2-a4
 	rts

@@ -7,7 +7,8 @@
  * Amiga version: that is up to 4500 dots in a frame, so there is code made
  * for each size of ring and each position in a byte: a bset per dot (see
  * plot.S).  The planes have room above and below the screen, so the dots
- * there need no checks.
+ * there need no checks.  The code is made while the first rings are still
+ * far away, so the tunnel starts at once.
  */
 #include "kernel.h"
 #include "tunneli_data.h"
@@ -30,6 +31,16 @@ static struct slot slot[SLOTS];     /* from far to near */
 static s16 mul40[2 * 256];
 static u8 *buf[3];                  /* triple: the blitter clears one */
 static u32 *cop[3];
+
+static u8 *code;
+static int made;                    /* circles that have their code */
+
+static void make_one(void)
+{
+    tun_code(code + made * 8 * CODE, px + made * PAIRS, pv + made * PAIRS);
+    k_flush_cache();
+    made++;
+}
 
 static u32 clear_at;                /* the next plane to clear .. */
 static volatile int clear_n;        /* .. and how many */
@@ -79,9 +90,7 @@ void part_main(void)
 {
     int i, cur = 0;
     u32 start;
-    u8 *code = k_alloc(CIRCLES * 8 * CODE);
-    for (i = 0; i < CIRCLES; i++)
-        tun_code(code + i * 8 * CODE, px + i * PAIRS, pv + i * PAIRS);
+    code = k_alloc_raw(CIRCLES * 8 * CODE);
     for (i = 0; i < SLOTS; i++) {
         struct slot *s = &slot[i];
         s->code = code + circle[i] * 8 * CODE;
@@ -94,7 +103,10 @@ void part_main(void)
     for (i = -256; i < 256; i++)
         mul40[256 + i] = i * 40;
     for (i = 0; i < 3; i++) {
-        buf[i] = k_alloc(BUFSZ);
+        int p;
+        buf[i] = k_alloc_raw(BUFSZ);
+        for (p = 0; p < 3; p++)
+            k_blit_clear(buf[i] + p * PLANE + ABOVE * 40, 0, 20, H);
         cop[i] = k_alloc(32 * 4);
         build_copper(i);
     }
@@ -102,7 +114,7 @@ void part_main(void)
     INTREQ = INTF_BLIT;
     INTENA = INTF_SETCLR | INTF_BLIT;
     k_set_copper(cop[0]);
-    start = k_frames;
+    start = k_frames - 12;              /* (17 steps without a ring yet) */
     for (;;) {
         /* one ring per 70 Hz frame */
         int n = (k_frames - start) * 7 / 5;
@@ -113,8 +125,17 @@ void part_main(void)
          * clearing the one shown until now */
         cur = cur == 2 ? 0 : cur + 1;
         p = path + n * 3;
+        /* the first ring is in slot n - 20 */
+        if (n >= 20)
+            while (made < CIRCLES && made <= circle[n < 20 + SLOTS ? n - 20 : SLOTS - 1])
+                make_one();
         tun_draw(p + 80 * 3, slot, SLOTS, p + 5 * 3, buf[cur] + (ABOVE + 100) * 40, mul40 + 256);
         k_set_copper(cop[cur]);
+        {
+            u32 f = k_frames;
+            while (made < CIRCLES && k_frames == f && BEAMLINE < 170)
+                make_one();
+        }
         k_waitvbl();
         while (clear_n)                 /* (long done) */
             ;

@@ -83,7 +83,7 @@ def build_music():
         os.makedirs(os.path.dirname(out), exist_ok=True)
         deps = [os.path.join(ROOT, s3m), os.path.join(ROOT, 'tools/s3m2paula.py'),
                 os.path.join(ROOT, 'tools/opt_alloc.py'), os.path.join(ROOT, 'tools/ringmix.py'), os.path.join(ROOT, 'tools/valloc.c'), os.path.join(ROOT, 'tools/manifest.py')]
-        if newer(out + '.smp', deps):
+        if newer('%s_%s.smp' % (out, orders.split(',')[0]), deps):
             for f in glob.glob(out + '*'):
                 os.remove(f)
             jobs.append([sys.executable, os.path.join(ROOT, 'tools/s3m2paula.py'), os.path.join(ROOT, s3m),
@@ -91,10 +91,10 @@ def build_music():
                 opts)
     parallel(run, jobs)
     for name, s3m, orders, budget, opts in MUSIC:
-        out = os.path.join(B, 'music', name)
-        if os.path.exists(out + '.trim'):
-            o, n = open(out + '.trim').read().split()
-            trim += '#define %s_TRIM_ORDER %s\n#define %s_TRIM_BYTES %s\n' % (name.upper(), o, name.upper(), n)
+        for o in orders.split(','):
+            t = [x.split() for x in open(os.path.join(B, 'music', '%s_%s.trim' % (name, o)))]
+            trim += 'static const struct music_trim %s_%s_trims[] = { %s{ 0, 0 } };\n' % (
+                name, o, ''.join('{ %s, %s }, ' % tuple(x) for x in t))
     p = os.path.join(B, 'gen/music_trim.h')
     os.makedirs(os.path.dirname(p), exist_ok=True)
     if not os.path.exists(p) or open(p).read() != trim:
@@ -107,7 +107,7 @@ def build_kernel(defs):
     objs = compile_dir(srcs, os.path.join(B, 'obj/kernel'), defs)
     elf = os.path.join(B, 'kernel.elf')
     run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', ] +
-        ([] if '--release' in sys.argv else ['--defsym=_klimit=0xAE00']) +   # test kernels: 4.5 KB of stack
+        ([] if '--release' in sys.argv and not os.environ.get('MEMSTAT') and not os.environ.get('FPSSTAT') else ['--defsym=_klimit=0xAE00']) +   # test kernels: 4.5 KB of stack
         ['-T', os.path.join(ROOT, 'tools/kernel.ld'), '-o', elf] + objs)
     run([OBJCOPY, '-O', 'binary', elf, os.path.join(B, 'kernel.bin')])
     return elf

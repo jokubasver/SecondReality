@@ -10,9 +10,9 @@
  *     the same striped line, further to the left or right.  So only that
  *     line is drawn, in 16 positions within a word, and the copper points
  *     each bitplane to its piece of it on every line.  The four planes
- *     show the current bars and those of 8, 16 and 24 VGA frames ago (4, 8
- *     and 12 in the last section, as the original's page flipping), so the
- *     colour is the overlap count.
+ *     show the current bars and those of 6, 12 and 18 pictures ago (3, 6
+ *     and 9 in the last section; the original's page flipping: 8 and 4 VGA
+ *     frames, which is 5.7 and 2.9), so the colour is the overlap count.
  *  4. the troll picture slides in, shakes and flashes.
  */
 #include "kernel.h"
@@ -21,17 +21,22 @@
  * (one row before the drums on row 0) */
 #define BEATROW 7
 #include "techno_data.h"
+#include "files.h"
 
 #define LINE0 0x48
 #define H 200
-#define BW 84                     /* circle field bytes per row (672 px) */
-#define PLA (BW * 400)
+/* the circle fields: only what is shown of them, bytes per row and rows */
+#define AB (2 * (40 - ALEFT))
+#define BB (2 * (40 - BLEFT))   /* (see also fast.S) */
+#define ROWS (2 * (200 - TOP))
+#define PLA (AB * ROWS)
 
 /* fast.S */
 void bars_dda(u16 *dst, int n, u32 o, s32 d, const u16 *lut, int base);
 void bars_list(u16 *dst, u16 *const *rows, int n);
 void bars_shift(const u16 *line, u16 *dst, int size, int stride, int step);
 void circ_lines(u16 *dst, const u8 *wave, int phase, const u16 *tab, int n);
+void circ_rows(const u8 *src, u8 *dst, int half, int n, const u8 *mirrored);
 
 static u32 *cop[2];
 static int cur;
@@ -84,6 +89,15 @@ static int orig_index(int i)
     return (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4) | ((i & 2) << 2);
 }
 
+static u8 *circ_a, *circ_b;
+
+/* a plane from its upper left quarter */
+static void whole(const u8 *src, u8 *dst, int bytes)
+{
+    circ_rows(src, dst, bytes / 2, ROWS / 2, mirrored);
+    k_blit_copy(dst + (ROWS / 2 - 1) * bytes, -2 * bytes, dst + ROWS / 2 * bytes, 0, bytes / 2, ROWS / 2, 0);
+}
+
 /* the parts of the two copper lists that change */
 struct circ_cop { u16 *col, *ptr, *line[2]; };
 static struct circ_cop ccop[2];
@@ -100,7 +114,7 @@ static void interference_init(int b)
     *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
     *c++ = CMOVE(R_DDFSTRT, 0x0030);
     *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-    *c++ = CMOVE(R_BPL1MOD, BW - 42);
+    *c++ = CMOVE(R_BPL1MOD, AB - 42);
     *c++ = CMOVE(R_BPLCON2, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     ccop[b].col = (u16 *)c + 1;
@@ -137,7 +151,7 @@ static void interference_copper(int ax, int ay, int bx, int by, int bpow, int si
     X = ax + 16;
     pw = ((X + 15) >> 4) - 1;
     dA = 16 * pw + 16 - X;
-    a = (u32)circ_a + muls16(ay, BW) + pw * 2;
+    a = (u32)circ_a + muls16(ay - TOP, AB) + pw * 2 - (ALEFT + 2);
     for (w = cc->ptr, i = 0; i < 3; i++, w += 8, a += PLA) {
         w[0] = a >> 16;
         w[2] = a;
@@ -147,9 +161,9 @@ static void interference_copper(int ax, int ay, int bx, int by, int bpow, int si
         X = bx + wobble[bpow][i] + 16;
         pw = ((X + 15) >> 4) - 1;
         tab[i][0] = dA | (16 * pw + 16 - X) << 4;
-        tab[i][1] = pw * 2;
+        tab[i][1] = pw * 2 - (BLEFT + 2);
     }
-    a = (u32)circ_b + muls16(by, BW) + tab[wave[(sinurot + 9) & 1023] >> 2][1];
+    a = (u32)circ_b + muls16(by - TOP, BB) + tab[wave[(sinurot + 9) & 1023] >> 2][1];
     w = cc->ptr + 4;
     w[0] = w[8] = a >> 16;
     w[2] = w[10] = a;
@@ -159,11 +173,16 @@ static void interference_copper(int ax, int ay, int bx, int by, int bpow, int si
 }
 
 static int palanimc, patdir;
+static int bars_init(void);
 
-static void interference(void)
+static void interference_prepare(void)
 {
-    int frame = 0, k, palfader = 0, scrnrot = 0, overrot = 211, sinurot = 0;
-    int sinuspower = 0, powercnt = 0, phase = 0, n;
+    int k, n;
+    circ_a = k_alloc_raw(PLA * 3);
+    circ_b = k_alloc_raw(BB * ROWS);
+    for (k = 0; k < 3; k++)
+        whole(quarter_a + k * (PLA / 4), circ_a + k * PLA, AB);
+    whole(quarter_b, circ_b, BB);
     for (k = 0; k < 1024; k++)
         wave[k] = ((sin255(k) >> 3) + 32) * 4;
     for (n = 0; n < 16; n++)
@@ -171,12 +190,21 @@ static void interference(void)
             wobble[n][k] = (k - 32) * n / 15;
     interference_init(0);
     interference_init(1);
+}
+
+static void interference(void)
+{
+    int frame = 0, k, palfader = 0, scrnrot = 0, overrot = 211, sinurot = 0;
+    int sinuspower = 0, powercnt = 0, phase = 0, n;
     {
         /* the original starts here on the sync point (order 18 row 60);
          * if loading made the part late, start as far into the effect as
          * the music already is, so the end (music tick 925) and the beats
          * after it stay in place */
         s32 late = k_mus_ticks_since(18, 60);
+#ifdef FPSSTAT
+        { extern u32 k_memstat[32]; k_memstat[31] = late; }
+#endif
         if (late < 0 || late > 400) late = 0;
 #ifdef MUSSTALL
         { extern volatile u32 k_dbg_val; k_dbg_val = 0x7e000000 | (late << 12); }
@@ -238,6 +266,7 @@ static void interference(void)
                                 sin255(overrot) / 4 + 160, sin255(overrot + 256) / 4 + 100,
                                 sinuspower, sinurot);
         }
+        bars_init();                        /* (a bit of it) */
         k_waitvbl();
     }
     /* flash to white */
@@ -331,7 +360,7 @@ static void columns(void)
 }
 
 /* ------------------------------------------------------------------ 3 */
-#define RING 19                  /* 24 VGA frames at 50 updates a second */
+#define RING 20                  /* 3 * 6 pictures, the one shown and the new one */
 #define BLOCK 8192
 /* A block of memory per frame has the striped line in all positions within
  * a word: 16 of 4096 dots, or 8 of 8192 dots, two dots apart (for bars that
@@ -343,12 +372,12 @@ static u8 *frames;               /* RING + 1 blocks */
 static u16 rows[RING][H];        /* each frame's address (lower word) per line */
 static u16 lut1[4096], lut2[4096];
 static int fnum;
-static s16 stamp[RING];          /* VGA frame each was drawn in */
-static int spacing;             /* VGA frames between the trail layers */
+static s16 stamp[RING];          /* when each was shown (k_frames) */
+static int spacing;             /* pictures between the trail layers */
 static u16 barpal[16][16];
 static int curpal;
 
-static void make_barpal(void)
+static void make_barpal(int first)          /* 8 of them */
 {
     static const u8 lv[5][3] = {
         { 0, 0, 0 }, { 38 * 64 / 111, 33 * 64 / 111, 44 * 64 / 111 },
@@ -356,7 +385,7 @@ static void make_barpal(void)
         { 67 * 64 / 111, 61 * 64 / 111, 73 * 64 / 111 },
         { 83 * 64 / 111, 77 * 64 / 111, 89 * 64 / 111 } };
     int c, a;
-    for (c = 0; c < 16; c++)
+    for (c = first; c < first + 8; c++)
         for (a = 0; a < 16; a++) {
             int n = (a & 1) + ((a >> 1) & 1) + ((a >> 2) & 1) + ((a >> 3) & 1);
             int r = lv[n][0] * (10 + c * 9 / 9) / 10;
@@ -369,54 +398,78 @@ static void make_barpal(void)
 static u16 rows_hi[RING];
 static struct { u32 *list; u16 *col, *hi, *line[2]; } barcop[2];
 
-static void bars_init(void)
+/* The tables and copper lists, a bit at a time so that the circles, which
+ * run meanwhile, keep their speed.  Returns 0 when there is nothing left. */
+static int bars_init(void)
 {
-    int i, b, y;
-    u16 *e;
-    frames = k_alloc(BLOCK * (RING + 2) - 8);
-    frames = (u8 *)(((u32)frames + BLOCK - 1) & ~(BLOCK - 1));
-    for (i = 0; i < 4096; i++) {
-        lut1[i] = (i & 15) << 9 | (i >> 4) << 1;
-        lut2[i] = (i & 7) << 10 | (i >> 3) << 1;
-    }
-    for (i = 0; i < RING; i++) {
-        rows_hi[i] = (u32)frames >> 16;
-        for (y = 0; y < H; y++)
-            rows[i][y] = (u32)frames;
-    }
-    e = (u16 *)(frames + RING * BLOCK);
-    for (i = EDGE / 16; i < 2 * EDGE / 16; i++)
-        e[i] = 0xffff;
-    bars_shift(e, e, 2 << 6 | 32, 512, 1);
-    for (b = 0; b < 2; b++) {
-        u32 *c = barcop[b].list = k_alloc((64 + 5 * H) * 4);
-        *c++ = CMOVE(R_DIWSTRT, 0x2c81);
-        *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
-        *c++ = CMOVE(R_DDFSTRT, 0x0038);
-        *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-        *c++ = CMOVE(R_BPL1MOD, 0);
-        *c++ = CMOVE(R_BPL2MOD, 0);
-        *c++ = CMOVE(R_BPLCON1, 0);
-        *c++ = CMOVE(R_BPLCON0, 0x0200);
-        barcop[b].col = (u16 *)c + 1;
-        for (i = 0; i < 16; i++)
-            *c++ = CMOVE(R_COLOR00 + i * 2, 0);
-        barcop[b].hi = (u16 *)c + 1;
-        for (i = 0; i < 4; i++)
-            *c++ = CMOVE(R_BPL1PTH + i * 4, 0);
-        *c++ = CWAIT(LINE0 - 1, 0xdd);
-        *c++ = CMOVE(R_BPLCON0, 0x4200);
-        for (y = 0; y < H; y++) {
-            if (y == SPLIT) *c++ = CWAIT_PAL;
-            if (y == 0 || y == SPLIT) barcop[b].line[y != 0] = (u16 *)c + 3;
-            *c++ = CWAIT((LINE0 + y) & 0xff, 0x07);
-            for (i = 0; i < 4; i++)
-                *c++ = CMOVE(R_BPL1PTH + 2 + i * 4, 0);
+    static int at;
+    static u32 *c;
+    int i, y, b = (at - 35 - RING) / 9, l;
+    if (at < 32) {
+        for (i = at * 128; i < (at + 1) * 128; i++) {
+            lut1[i] = (i & 15) << 9 | (i >> 4) << 1;
+            lut2[i] = (i & 7) << 10 | (i >> 3) << 1;
         }
-        *c++ = CWAIT((LINE0 + H) & 0xff, 0x07);
-        *c++ = CMOVE(R_BPLCON0, 0x0200);
-        *c++ = CEND;
-    }
+    } else if (at < 32 + RING) {
+        rows_hi[at - 32] = (u32)frames >> 16;
+        for (y = 0; y < H; y++)
+            rows[at - 32][y] = (u32)frames;
+    } else if (at == 32 + RING) {
+        u16 *e = (u16 *)(frames + RING * BLOCK);
+        memset(frames, 0, 64);              /* (all lines are black there) */
+        memset(e, 0, 512);
+        for (i = EDGE / 16; i < 2 * EDGE / 16; i++)
+            e[i] = 0xffff;
+        bars_shift(e, e, 2 << 6 | 32, 512, 1);
+    } else if (at < 35 + RING) {
+        make_barpal((at - 33 - RING) * 8);
+    } else if (b < 2) {
+        l = (at - 35 - RING) % 9;
+        if (!l) {
+            c = barcop[b].list;
+            *c++ = CMOVE(R_DIWSTRT, 0x2c81);
+            *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
+            *c++ = CMOVE(R_DDFSTRT, 0x0038);
+            *c++ = CMOVE(R_DDFSTOP, 0x00d0);
+            *c++ = CMOVE(R_BPL1MOD, 0);
+            *c++ = CMOVE(R_BPL2MOD, 0);
+            *c++ = CMOVE(R_BPLCON1, 0);
+            *c++ = CMOVE(R_BPLCON0, 0x0200);
+            barcop[b].col = (u16 *)c + 1;
+            for (i = 0; i < 16; i++)
+                *c++ = CMOVE(R_COLOR00 + i * 2, 0);
+            barcop[b].hi = (u16 *)c + 1;
+            for (i = 0; i < 4; i++)
+                *c++ = CMOVE(R_BPL1PTH + i * 4, 0);
+            *c++ = CWAIT(LINE0 - 1, 0xdd);
+            *c++ = CMOVE(R_BPLCON0, 0x4200);
+        } else {
+            for (y = (l - 1) * 25; y < l * 25; y++) {
+                if (y == SPLIT) *c++ = CWAIT_PAL;
+                if (y == 0 || y == SPLIT) barcop[b].line[y != 0] = (u16 *)c + 3;
+                *c++ = CWAIT((LINE0 + y) & 0xff, 0x07);
+                for (i = 0; i < 4; i++)
+                    *c++ = CMOVE(R_BPL1PTH + 2 + i * 4, 0);
+            }
+            if (l == 8) {
+                *c++ = CWAIT((LINE0 + H) & 0xff, 0x07);
+                *c++ = CMOVE(R_BPLCON0, 0x0200);
+                *c++ = CEND;
+            }
+        }
+    } else
+        return 0;
+    at++;
+    return 1;
+}
+
+/* its memory */
+static void bars_prepare(void)
+{
+    frames = k_alloc_raw(BLOCK * (RING + 2) - 8);
+    frames = (u8 *)(((u32)frames + BLOCK - 1) & ~(BLOCK - 1));
+    barcop[0].list = k_alloc_raw((64 + 5 * H) * 4);
+    barcop[1].list = k_alloc_raw((64 + 5 * H) * 4);
 }
 
 /* left: columns to leave black on the left */
@@ -449,21 +502,30 @@ static void bars_copper(int left)
     k_set_copper(barcop[cur].list);
 }
 
+/* where the bars are; in between two VGA frames in fifths */
+struct place { int rot, width, x, y; };
+
+static int sin5(int a)                      /* of fifths */
+{
+    int i = a / 5, f = a - i * 5;
+    return (k_sin(i) * (5 - f) + k_sin(i + 1) * f) / 5;
+}
+
 /* Eleven bars and the gaps between them, all as wide as each other, around
- * (wx, wy); the ends of the bars are never on the screen. */
-static void draw_bars(int rot, int vm, int wx, int wy)
+ * (x, y); the ends of the bars are never on the screen. */
+static void draw_bars(const struct place *w)
 {
     u8 *f = frames + fnum * BLOCK;
     u16 *r = rows[fnum], *l = (u16 *)f;
-    int s = k_sin(rot), c = k_sin(rot + 256), i, y, ya, yb;
+    int s = sin5(w->rot), c = sin5(w->rot + 256 * 5), i, y, ya, yb;
     s32 d, e, o, top;            /* in 1/4096 dots */
     rows_hi[fnum] = (u32)f >> 16;
     if (!c) c = 64;
     d = -(s * 78643 / c) >> 4;              /* to the left per line (1.2 tan) */
-    e = ((vm * 1567) << 13) / ((c < 0 ? -c : c) >> 1);     /* width in a line */
+    e = (w->width * 1567 / (5 * 64) << 13) / ((c < 0 ? -c : c) >> 1);     /* width in a line */
     /* where line 0 starts in the striped line: EDGE black dots, 11 bars with
      * 10 gaps, black dots */
-    o = ((EDGE - wx) << 12) + 10 * e + (e >> 1) - d * wy;
+    o = (EDGE << 12) - (w->x << 12) / 5 + 10 * e + (e >> 1) - d / 5 * w->y;
     top = 21 * e + (EDGE << 12);
     if (e < 350 << 12) {
         int half = e > 162 << 12, base = (u32)f & 0xffff;
@@ -544,65 +606,83 @@ static void beat_flash(int n)
 }
 
 /* doit1/2/3: mode 1 = bouncing spread, 2 = accelerating spin, 3 = + moving */
+static struct { int mode, rot, rota, vm, vma, rot2, xpos, xposa, left; } mv;
+
+static void bars_place(struct place *w)
+{
+    w->rot = mv.rot;
+    w->width = mv.mode == 1 ? mv.vm * 64 : mv.vm;
+    w->x = 160;
+    w->y = 100;
+    if (mv.mode == 3) {
+        int r = mv.rot2 < 32 ? mv.rot2 : 32;
+        w->x += sin255(mv.rot2) * r / 128 + 320 - mv.xpos;
+        w->y += sin255(mv.rot2 + 256) * r / 128;
+    }
+}
+
+/* a VGA frame; the original moves once per drawn frame */
+static void bars_step(void)
+{
+    mv.left--;
+    if (mv.mode == 3) {
+        if (mv.left < 333 && mv.xpos) {
+            mv.xpos -= mv.xposa / 4;
+            if (mv.xpos < 0) mv.xpos = 0;
+            else mv.xposa++;
+        }
+        mv.rot2 += 17;
+    }
+    if (mv.mode == 1) {
+        mv.rot += 2;
+        mv.vm += mv.vma;
+        if (mv.vm < 25) { mv.vm -= mv.vma; mv.vma = -mv.vma; }
+    } else {
+        mv.rot += mv.rota++ / 10;
+        mv.vm += mv.vma;
+        if (mv.vm < 0) { mv.vm -= mv.vma; mv.vma = -mv.vma; }
+    }
+    mv.vma--;
+}
+
 static void bars(int mode, int count)
 {
-    int rot = mode == 1 ? 45 : (mode == 2 ? 50 : 45), rota = 10;
-    int vm = mode == 1 ? 50 : 100 * 64, vma = 0, rot2 = 0, xpos = 320, xposa = 0, i;
-    /* (the frames of the last section keep their age) */
-    for (i = 0; i < RING; i++)
-        stamp[i] -= done70;
-    spacing = mode == 3 ? 4 : 8;
-    tbase = k_frames; done70 = 0;
-    while (!k_exit() && count > 0) {
-        int n = steps70(), wx = 160, wy = 100, b;
-        if (n < 1) {
-            k_waitvbl();
-            continue;
+    struct place a, b, w;                   /* now and in the next VGA frame, shown */
+    int done = 0, flashed = 0, n, f;
+    mv.mode = mode;
+    mv.rot = mode == 2 ? 50 : 45;
+    mv.rota = 10;
+    mv.vm = mode == 1 ? 50 : 100 * 64;
+    mv.vma = mv.rot2 = mv.xposa = 0;
+    mv.xpos = 320;
+    mv.left = count;
+    spacing = mode == 3 ? 3 : 6;
+    bars_place(&a);
+    bars_step();
+    bars_place(&b);
+    tbase = k_frames;
+    while (!k_exit()) {
+        n = (k_frames - tbase) * 7;
+        f = n % 5;
+        for (n /= 5; done < n; done++) {
+            a = b;
+            bars_step();
+            bars_place(&b);
         }
-        count -= n;
-        beat_flash(n);
-        if (mode == 3) {
-            if (k_mus_frame > 2520) break;
-            if (count < 333) {
-                int r = n;
-                while (r--) {
-                    xpos -= xposa / 4;
-                    if (xpos < 0) xpos = 0;
-                    else xposa++;
-                }
-                if (xpos == 0) break;
-            }
-            if (rot2 < 32) {
-                wx = sin255(rot2) * rot2 / 8 + 160;
-                wy = sin255(rot2 + 256) * rot2 / 8 + 100;
-            } else {
-                wx = sin255(rot2) / 4 + 160;
-                wy = sin255(rot2 + 256) / 4 + 100;
-            }
-            rot2 += 17 * n;
-            wx += 320 - xpos;
-        }
+        if (mv.left < 0 || (mode == 3 && (k_mus_frame > 2520 || !mv.xpos)))
+            break;
+        beat_flash(n - flashed);
+        flashed = n;
+        w.rot = a.rot * 5 + (b.rot - a.rot) * f;
+        w.width = a.width * 5 + (b.width - a.width) * f;
+        w.x = a.x * 5 + (b.x - a.x) * f;
+        w.y = a.y * 5 + (b.y - a.y) * f;
         if (++fnum == RING) fnum = 0;
-        stamp[fnum] = done70;
-        draw_bars(rot, mode == 1 ? vm : vm / 64, wx, wy);
-        /* the original advances once per drawn frame; scale to time */
-        for (b = 0; b < n; b++) {
-            if (mode == 1) {
-                rot += 2;
-                vm += vma;
-                if (vm < 25) { vm -= vma; vma = -vma; }
-                vma--;
-            } else {
-                rot += rota / 10;
-                vm += vma;
-                if (vm < 0) { vm -= vma; vma = -vma; }
-                vma--;
-                rota++;
-            }
-        }
+        stamp[fnum] = k_frames;
+        draw_bars(&w);
         /* leaving to the right: the left ends of the bars come into view */
-        b = wx - 330;
-        bars_copper(b < 0 ? 0 : b > 126 ? 126 : b);
+        n = w.x / 5 - 330;
+        bars_copper(n < 0 ? 0 : n > 126 ? 126 : n);
         k_waitvbl();
     }
 }
@@ -610,6 +690,7 @@ static void bars(int mode, int count)
 /* ------------------------------------------------------------------ 4 */
 static void troll_part(void)
 {
+    const u8 *troll = k_load(F_TROLL), *troll_pal = troll + 5 * 8000;
     /* 672 pixel wide buffer: left part black, picture at x 336 */
     u8 *pic = k_alloc(84 * H * 5);
     u32 *c0 = k_alloc(80 * 4);
@@ -699,12 +780,20 @@ static void troll_part(void)
 
 void part_main(void)
 {
+    int i;
+    interference_prepare();
+    bars_prepare();
     while (!k_exit() && k_mus_plus() < -4 && !k_mus_after(18, 60))
         k_waitvbl();
     interference();
     columns();
-    make_barpal();
-    bars_init();
+    k_free(circ_a);
+    k_free(circ_b);
+    while (bars_init())
+        ;
+    /* the pictures before the first one are black */
+    for (i = 0; i < RING; i++)
+        stamp[i] = k_frames - 1 - (RING - i) % RING;
     bars(1, 70 * 6);
     bars(2, 70 * 12);
     bars(3, 70 * 14);

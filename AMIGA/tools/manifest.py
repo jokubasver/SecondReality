@@ -12,7 +12,7 @@ MIX1 = ('20-38:2:40,39-41:2:35,'            # TECHNO, PANIC
 # name, module, stream start orders, sample budget, extra converter options
 MUSIC = [
     ('mus0', '../MAIN/MUSIC0.S3M', '0,18', 200000, ['--all8', '--mix', MIX0]),
-    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--trim-order', '92', '--all8', '--mix', MIX1]),
+    ('mus1', '../MAIN/MUSIC1.S3M', '0', 320000, ['--all8', '--mix', MIX1]),
 ]
 
 # part directories under src/parts
@@ -23,9 +23,10 @@ EXTRA_SIZE = 0x34000
 
 # (id, path, packing: lz | delta | store, disk)
 FILES = [
-    ('MUS0_BANK', 'build/music/mus0.smp', 'delta', 1),
+    ('MUS0_BANK', 'build/music/mus0_0.smp', 'delta', 1),
     ('MUS0_S0', 'build/music/mus0_0.str', 'store', 1),
-    ('MUS1_BANK', 'build/music/mus1.smp', 'delta', 1),
+    # (as it is: it is loaded to where it stays, long before it is played)
+    ('MUS1_BANK', 'build/music/mus1_0.smp', 'store', 1),
     ('MUS1_S0', 'build/music/mus1_0.str', 'store', 1),
     # all 8 voices mixed by the CPU (WHDLoad's music option)
     ('MUS0_S0_8', 'build/music/mus08_0.str', 'store', 3),
@@ -33,11 +34,12 @@ FILES = [
     ('PART_TEST', 'build/parts/test.prt', 'lz', 1),
     ('PART_ALKU', 'build/parts/alku.prt', 'lz', 1),
     ('PART_U2A', 'build/parts/u2a.prt', 'lz', 1),
-    ('PART_PAM', 'build/parts/pam.prt', 'lz', 1),
+    ('PART_PAM', 'build/parts/pam.prt', 'store', 1),   # (its pictures are packed)
     ('PART_BEGLOGO', 'build/parts/beglogo.prt', 'lz', 1),
     ('PART_GLENZ', 'build/parts/glenz.prt', 'lz', 1),
     ('PART_TUNNELI', 'build/parts/tunneli.prt', 'lz', 1),
-    ('PART_TECHNO', 'build/parts/techno.prt', 'lz', 1),
+    ('PART_TECHNO', 'build/parts/techno.prt', 'store', 1),   # (ready in no time)
+    ('TROLL', 'build/gen/troll.bin', 'lz', 1),
     # ---- disk 2
     ('PART_PANIC', 'build/parts/panic.prt', 'lz', 2),
     ('PART_MNTSCRL', 'build/parts/mntscrl.prt', 'lz', 2),
@@ -51,7 +53,7 @@ FILES = [
     ('PART_ENDLOGO', 'build/parts/endlogo.prt', 'lz', 2),
     ('PART_CRED', 'build/parts/cred.prt', 'lz', 2),
     ('PART_ENDSCRL', 'build/parts/endscrl.prt', 'lz', 2),
-    ('MUS0_BANK2', 'build/music/mus0.smp', 'delta', 2),
+    ('MUS0_BANK2', 'build/music/mus0_18.smp', 'delta', 2),
     ('MUS0_S18', 'build/music/mus0_18.str', 'store', 2),
     ('MUS0_S18_8', 'build/music/mus08_18.str', 'store', 3),
 ]

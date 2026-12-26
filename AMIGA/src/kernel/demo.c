@@ -8,6 +8,7 @@
 
 void k_run_part(int id);
 void k_preload(int id);
+void k_preload_reserve(int id);
 void k_music_load_bank(int slot, int file_id);
 void k_music_free_bank(int slot);
 void k_music_play(int slot, int stream_id);
@@ -42,8 +43,13 @@ void demo_main(void)
     }
 #else
     /* ---- music 0: intro */
+    /* The big bank of music 1 goes to the lower end of the memory, where it
+     * is not in the way of the parts; it is loaded during ALKU, which leaves
+     * the time for it. */
+    k_preload_reserve(F_MUS1_BANK);
     k_music_load_bank(0, F_MUS0_BANK);
     k_music_play(0, STR(F_MUS0_S0));
+    k_music_trims(0, mus0_0_trims);
 #ifndef SKIP_INTRO
     k_preload_after(F_PART_U2A);
     k_run_part(F_PART_ALKU);
@@ -71,26 +77,21 @@ void demo_main(void)
         static u32 white[4] = { CMOVE(R_BPLCON0, 0x0200), CMOVE(R_COLOR00, 0xfff), CEND, CEND };
         k_set_copper(white);
     }
-    /* music 1 loads in the background while the title is shown */
-    k_preload_after(F_MUS1_BANK);
+    /* loads in the background while the title is shown */
     k_preload_after(STR(F_MUS1_S0));
     k_preload_after(F_PART_GLENZ);
     k_run_part(F_PART_BEGLOGO);
     /* ---- music 1 */
     k_music_load_bank(1, F_MUS1_BANK);
     k_music_play(1, STR(F_MUS1_S0));
-#ifdef MUS1_TRIM_ORDER
-    {
-        void k_music_trim_at(int slot, int order, u32 bytes);
-        k_music_trim_at(1, MUS1_TRIM_ORDER, MUS1_TRIM_BYTES);
-    }
-#endif
+    k_music_trims(1, mus1_0_trims);
     k_music_free_bank(0);
     k_preload_after(F_PART_TUNNELI);
     k_run_part(F_PART_GLENZ);
     k_preload_after(F_PART_TECHNO);
     k_run_part(F_PART_TUNNELI);
     solid(0);
+    k_preload_after(F_TROLL);
     k_run_part(F_PART_TECHNO);
     /* ---- disk 2 */
     {
@@ -124,6 +125,7 @@ void demo_main(void)
     solid(0);
     k_preload_after(F_MUS0_BANK2);  /* (no room next to JPLOGO before it is unpacked) */
     k_preload_after(F_PART_U2E);
+    k_preload_after(STR(F_MUS0_S18));
     k_run_part(F_PART_JPLOGO);
     /* ---- music 0 again: JPLOGO ended on white */
     {
@@ -134,6 +136,7 @@ void demo_main(void)
         k_music_free_bank(1);
         k_music_load_bank(0, F_MUS0_BANK2);
         k_music_play(0, STR(F_MUS0_S18));
+        k_music_trims(0, mus0_18_trims);
     }
     k_preload_after(F_PART_ENDLOGO);
     k_run_part(F_PART_U2E);

@@ -189,7 +189,6 @@ int k_waitvbl(void)
 #ifdef FPSSTAT
     busy += (f - last_wait) * 313 + ((*(volatile u32 *)0xdff004 >> 8) & 0x1ff);
 #endif
-    trim_check();
     while (k_frames == f)
         ;
     k_free_old();
@@ -276,9 +275,11 @@ void k_set_copper(const void *list)
     }
 }
 
-/* frees the previous part's memory if an interrupt took its display away */
+/* frees the previous part's memory if an interrupt took its display away,
+ * and that of the samples the music is done with */
 void k_free_old(void)
 {
+    trim_check();
     if (old_unseen && k_frames != unseen_since) {
         old_unseen = 0;
         k_mem_free_tag(MEM_OLD);
@@ -357,26 +358,53 @@ static u32 find_gap_high(u32 size)
     return best;
 }
 
-/* lower end of the smallest gap that fits (for what stays longer than a part:
- * music and preloads, so that they do not split the large area the parts
- * need) */
+/* For what stays longer than a part, music and preloads: the lower or upper
+ * end of a gap so that the largest area that is left, for the parts, is as
+ * large as possible (else in the smallest gap).  leaving: a block that will
+ * be free soon. */
+static u32 leaving;
+
+static u32 largest_with(u32 p, u32 size)
+{
+    u32 pos = FREE_START, best = 0, lim;
+    int i, put = 0;
+    for (i = 0; i <= nblk; i++) {
+        lim = i < nblk ? blk[i].start : CHIP_END;
+        if (i < nblk && lim == leaving)
+            continue;
+        if (!put && p < lim) {              /* the new block comes first */
+            if (p > pos && p - pos > best) best = p - pos;
+            pos = p + size;
+            put = 1;
+        }
+        if (lim > pos && lim - pos > best) best = lim - pos;
+        if (i < nblk && blk[i].end > pos) pos = (blk[i].end + 7) & ~7u;
+    }
+    return best;
+}
+
 static u32 find_gap_best(u32 size)
 {
-    u32 pos = FREE_START, best = 0, bsize = ~0u;
-    int i;
+    u32 pos = FREE_START, best = 0, most = 0, gap = ~0u;
+    int i, k;
     for (i = 0; i <= nblk; i++) {
         u32 lim = i < nblk ? blk[i].start : CHIP_END;
-        if (lim >= pos && lim - pos >= size && lim - pos < bsize) {
-            best = pos;
-            bsize = lim - pos;
-        }
+        if (lim >= pos && lim - pos >= size)
+            for (k = 0; k < 2; k++) {
+                u32 p = k ? (lim - size) & ~7u : pos, l = largest_with(p, size);
+                if (!best || l > most || (l == most && lim - pos < gap)) {
+                    best = p;
+                    most = l;
+                    gap = lim - pos;
+                }
+            }
         if (i < nblk && blk[i].end > pos)
             pos = (blk[i].end + 7) & ~7u;
     }
     return best;
 }
 
-static int alloc_high;
+static int alloc_high, no_clear;
 
 static u32 find_place(u32 size, int tag)
 {
@@ -447,7 +475,8 @@ void *k_alloc_tag(u32 size, int tag)
         if ((big >> 4) < (k_memstat[q] >> 16)) k_memstat[q] = (k_memstat[q] & 0xffff) | ((big >> 4) << 16);
     }
 #endif
-    memset((void *)p, 0, size);
+    if (!no_clear)
+        memset((void *)p, 0, size);
     return (void *)p;
 }
 #if defined(MEMSTAT) || defined(FPSSTAT)
@@ -456,6 +485,16 @@ int k_memstat_part;
 #endif
 
 void *k_alloc(u32 size) { return k_alloc_tag(size, MEM_PART); }
+
+/* the same, not cleared */
+void *k_alloc_raw(u32 size)
+{
+    void *p;
+    no_clear = 1;
+    p = k_alloc(size);
+    no_clear = 0;
+    return p;
+}
 
 /* WHDLoad with the Fast RAM option: memory for the running part's code,
  * variables and tables behind the music's pool (see slave.S), stack on top */
@@ -519,6 +558,7 @@ u32 k_file_size(int id) { return k_dir[id].size; }
 /* state: 0 free, 1 pending (no memory yet), 2 loading/loaded,
  * 3 waiting for the next part to be unpacked */
 static struct { int id; int state; u8 *buf; volatile int done; } pre[MAXPRE];
+#define STORED(d) ((d)->flags & 1)
 
 /* WHDLoad: a file stored uncompressed can be read where it is, in the disk
  * images in expansion memory (0: it has to be loaded) */
@@ -536,9 +576,11 @@ static void preload_kick(void)
     for (i = 0; i < MAXPRE; i++) {
         if (pre[i].state == 1) {
             const struct dir_entry *d = &k_dir[pre[i].id];
-            if (k_mem_free_largest() < d->packed + 64)
-                return;          /* keep the order: wait for more memory */
-            pre[i].buf = k_alloc_tag(d->packed, MEM_KEEP);
+            if (!pre[i].buf) {
+                if (k_mem_free_largest() < d->packed + 64)
+                    return;      /* keep the order: wait for more memory */
+                pre[i].buf = k_alloc_tag(d->packed, MEM_KEEP);
+            }
             pre[i].state = 2;
             k_loader_queue(d->disk, d->offset, d->packed, pre[i].buf, &pre[i].done);
         }
@@ -575,6 +617,19 @@ void k_preload_after(int id)
             return;
         }
     }
+}
+
+/* The same for a file that is not packed, which stays where it is loaded
+ * to: that memory is taken now. */
+void k_preload_reserve(int id)
+{
+    int i;
+    for (i = 0; pre[i].state; i++)
+        ;
+    pre[i].id = id;
+    pre[i].state = 3;
+    pre[i].done = 0;
+    pre[i].buf = k_alloc_tag(k_dir[id].packed, MEM_KEEP);
 }
 
 static void release_after(void)
@@ -632,16 +687,32 @@ void *k_load_ex(int id, u32 extra, int tag)
             if (pre[i].state == 1 || pre[i].state == 3) {
                 /* not started (no memory yet, or deferred): load it directly */
                 pre[i].state = 0;
+                if (pre[i].buf)
+                    k_free(pre[i].buf);
+                pre[i].buf = NULL;
                 break;
             }
             PHASE(0x11000000 | id);
             wait_done(&pre[i].done);
             PHASE(0x12000000 | id);
+            if (STORED(d) && !extra) {
+                /* it can stay where it is */
+                int k;
+                dst = pre[i].buf;
+                for (k = 0; k < nblk; k++)
+                    if (blk[k].start == (u32)dst)
+                        blk[k].tag = tag;
+                pre[i].buf = NULL;
+                pre[i].state = 0;
+                return dst;
+            }
+            leaving = (u32)pre[i].buf;
             dst = k_alloc_tag(d->size + extra + 8, tag);
+            leaving = 0;
             k_dbg_val = (u32)dst;
             PHASE(0x13000000 | id);
-            if (d->flags & 1)
-                memcpy(dst, pre[i].buf, d->packed);     /* stored */
+            if (STORED(d))
+                memcpy(dst, pre[i].buf, d->packed);
             else
                 unlz(pre[i].buf, dst);
             PHASE(0x14000000 | id);
@@ -765,33 +836,34 @@ void k_music_load_bank(int slot, int file_id)
     music_bank[slot] = k_load_ex(file_id, 0, MEM_KEEP);
 }
 
-/* Once the song reaches 'order', the bank in 'slot' needs only its first
- * 'bytes' (the converter puts the samples used late first): the rest of
- * its memory is given back (checked from k_waitvbl, i.e. not in an
- * interrupt). */
-static int trim_slot = -1, trim_order;
-static u32 trim_bytes;
+/* As the song goes on, the bank in 'slot' needs less and less (the
+ * converter puts the samples used last first): the rest of its memory is
+ * given back (from k_waitvbl, i.e. not in an interrupt). */
+static const struct music_trim *trim;
+static int trim_slot;
 
-void k_music_trim_at(int slot, int order, u32 bytes)
+void k_music_trims(int slot, const struct music_trim *t)
 {
     trim_slot = slot;
-    trim_order = order;
-    trim_bytes = bytes;
+    trim = t;
 }
 
 static void trim_check(void)
 {
     int i;
-    void *p;
-    if (trim_slot < 0 || k_mus_order < trim_order)
+    u32 p, end;
+    if (!trim || !trim->order || k_mus_order < trim->order)
         return;
-    p = music_bank[trim_slot];
-    trim_slot = -1;
+    while (trim[1].order && k_mus_order >= trim[1].order)
+        trim++;
+    p = (u32)music_bank[trim_slot];
+    end = (p + trim->bytes + 7) & ~7u;
+    trim++;
     if (!p)
         return;
     for (i = 0; i < nblk; i++)
-        if (blk[i].start == (u32)p && blk[i].end > (u32)p + trim_bytes) {
-            blk[i].end = ((u32)p + trim_bytes + 7) & ~7u;
+        if (blk[i].start == p && blk[i].end > end) {
+            blk[i].end = end;
             preload_kick();
             break;
         }
@@ -800,6 +872,8 @@ static void trim_check(void)
 void k_music_free_bank(int slot)
 {
     PHASE(0x71000000 | slot);
+    if (trim && trim_slot == slot)
+        trim = NULL;
     if (music_bank[slot])
         k_free(music_bank[slot]);
     music_bank[slot] = NULL;

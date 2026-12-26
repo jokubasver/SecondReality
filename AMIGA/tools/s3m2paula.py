@@ -369,7 +369,7 @@ def sinc_resample(x, ratio, loopbeg=None, looplen=None, taps=16):
 
 
 def build_samples(mod, sims, budget, verbose=True):
-    """Choose per-sample rate factors to fit 'budget' bytes and build the bank."""
+    """Choose per-sample rate factors to fit 'budget' bytes and make the samples."""
     used = {}
     maxpos = {}
     vols = {}
@@ -419,17 +419,7 @@ def build_samples(mod, sims, budget, verbose=True):
         if verbose: print('  bandwidth Q = %.0f Hz' % lo)
     bank = bytearray(4)     # 4 zero bytes at the start = silence for Paula
     table = {}
-    # samples heard until late in the song first, so the bank can be cut
-    # short once the others are no longer needed (see write_bank)
-    lastuse = {}
-    for emu, ticks in sims:
-        o = 0
-        for mk, voices, tempo in ticks:
-            if mk: o = mk[0]
-            for st in voices:
-                if st is not None and st[3] > 0:
-                    lastuse[st[0]] = max(lastuse.get(st[0], 0), o)
-    for k, d in sorted(info.items(), key=lambda kd: (-lastuse.get(kd[0], 0), kd[0])):
+    for k, d in sorted(info.items()):
         s = d['s']
         r = rs[k]
         x = np.frombuffer(s.pcm[:d['len']], dtype=np.int8).astype(np.float64)
@@ -462,7 +452,7 @@ def build_samples(mod, sims, budget, verbose=True):
         off = len(bank)
         bank += y.tobytes()
         if len(bank) & 1: bank += b'\0'
-        table[k] = dict(off=off, len=len(y), lb=newlb, ll=newll, r=r, g=g, last=lastuse.get(k, 0))
+        table[k] = dict(off=off, len=len(y), lb=newlb, ll=newll, r=r, g=g)
         if verbose:
             print('  smp %2d %-28s %6d -> %6d  r=%.3f g=%.2f fmax=%.0f%s' % (
                 k, s.name[:28], len(s.pcm), len(y), r, g, d['fmax'], ' loop' if s.loop else ''))
@@ -519,15 +509,41 @@ def write_bank(path, bank, table):
     return len(hdr) + len(bank)
 
 
-def trim_size(table, order):
-    """bank file bytes still needed once the song is at 'order' or later"""
+def last_use(ticks):
+    """sample -> last order in which it is heard"""
+    last, o = {}, 0
+    for mk, voices, tempo in ticks:
+        if mk: o = mk[0]
+        for st in voices:
+            if st is not None and st[3] > 0:
+                last[st[0]] = max(last.get(st[0], 0), o)
+    return last
+
+
+def part_of_bank(bank, table, ticks):
+    """The samples heard from one start of the song, those needed longest
+    first, so that the bank can be cut short while the song goes on."""
+    last = last_use(ticks)
+    b, t = bytearray(4), {}             # (4 zero bytes = silence for Paula)
+    for k in sorted(last, key=lambda k: (-last[k], k)):
+        if k in table:
+            q = table[k]
+            t[k] = dict(q, off=len(b), last=last[k])
+            b += bank[q['off']:q['off'] + q['len'] + (q['len'] & 1)]
+    return b, t
+
+
+def trims(table, least=2048):
+    """[(order, bank file bytes still needed from then on), ...]"""
     hdr = 2 + 10 * len(table)
     hdr += -hdr & 3
-    end = 4
-    for k, t in table.items():
-        if t['last'] >= order:
-            end = max(end, t['off'] + t['len'])
-    return hdr + ((end + 1) & ~1)
+    out, have = [], max(t['off'] + t['len'] for t in table.values())
+    for order in range(1, max(t['last'] for t in table.values()) + 2):
+        end = max([4] + [t['off'] + t['len'] for t in table.values() if t['last'] >= order])
+        if have - end >= least and end > 4:
+            out.append((order, hdr + ((end + 1) & ~1)))
+            have = end
+    return out
 
 
 def write_wav(path, sides, rate=44100):
@@ -589,7 +605,6 @@ def main():
                     'a list of first-last order:voices:percent of the CPU')
     ap.add_argument('--all8', action='store_true',
                     help='also write <out>8_<order>.str with all 8 voices everywhere (accelerated machines)')
-    ap.add_argument('--trim-order', type=int, help='write <out>.trim: bank size needed from this order on')
     a = ap.parse_args()
     import ringmix
     mod = S3M(a.s3m)
@@ -609,14 +624,14 @@ def main():
         print('order %d: %d ticks, %.1f s' % (so, len(ticks), secs))
         sims.append((emu, ticks))
     bank, table = build_samples(mod, sims, a.budget)
-    size = write_bank(a.out + '.smp', bank, table)
-    print('sample bank %d bytes' % size)
-    if a.trim_order is not None:
-        ts = trim_size(table, a.trim_order)
-        open(a.out + '.trim', 'w').write('%d %d\n' % (a.trim_order, ts))
-        print('from order %d the bank needs %d bytes' % (a.trim_order, ts))
     mixes = (a.mix.split('/') + [''] * len(starts))[:len(starts)]
+    whole = bank, table
     for so, (emu, ticks), mix in zip(starts, sims, mixes):
+        bank, table = part_of_bank(*whole, ticks)
+        size = write_bank('%s_%d.smp' % (a.out, so), bank, table)
+        cut = trims(table)
+        print('bank from order %d: %d bytes; needed later:' % (so, size), ', '.join('%d: %d' % c for c in cut))
+        open('%s_%d.trim' % (a.out, so), 'w').write(''.join('%d %d\n' % c for c in cut))
         for name, spec, worth in [('', mix, 0.3)] + ([('8', '0-255:4:999', 0.0)] if a.all8 else []):
             notes, rings = ringmix.arrange(mod, ticks, table, bank, chmap, spec, GAIN, worth)
             recs = ringmix.encode(notes, rings, ticks, table)

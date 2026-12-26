@@ -17,6 +17,7 @@ typedef signed int s32;
 #define DMACONR  REG16(0x002)
 #define VPOSR    REG16(0x004)
 #define VHPOSR   REG16(0x006)
+#define BEAMLINE ((REG32(0x004) >> 8) & 0x1ff)
 #define DSKDATR  REG16(0x008)
 #define JOY0DAT  REG16(0x00a)
 #define JOY1DAT  REG16(0x00c)

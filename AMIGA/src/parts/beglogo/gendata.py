@@ -6,7 +6,10 @@ import gfxconv, readp
 
 out = sys.argv[1]
 w, h, rows, pal = readp.read(os.path.join(gfxconv.ROOT, 'BEG/SRTITLE.UP'))
-idx, qpal = gfxconv.picture(rows, pal, 320, 200, 32)
+# colour 0, the border, is black
+idx, qpal = gfxconv.picture(rows, pal, 320, 200, 31)
+idx = [[v + 1 for v in r] for r in idx]
+qpal = [(0, 0, 0)] + list(qpal)
 H = gfxconv.Header('beglogo_data.h')
 pl = gfxconv.planes(idx, 5, width=320)
 H.array('pic', b''.join(pl), chip=True)

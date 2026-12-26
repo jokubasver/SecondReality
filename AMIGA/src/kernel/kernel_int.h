@@ -35,7 +35,7 @@ struct dir_entry {
     u32 packed;        /* packed size */
     u32 size;          /* unpacked size */
 };
-#define DIR_MAX 128
+#define DIR_MAX 48
 extern struct dir_entry k_dir[DIR_MAX];
 
 /* loader */
@@ -51,6 +51,8 @@ void k_music_init(void);
 void k_music_start(const void *bank, const void *stream);
 void k_music_stop(void);
 void k_preload_after(int id);
+struct music_trim { s16 order; u32 bytes; };   /* what a bank needs from an order on */
+void k_music_trims(int slot, const struct music_trim *t);
 void k_music_tick(void);
 void k_music_dma(void);
 void k_music_slow(void);

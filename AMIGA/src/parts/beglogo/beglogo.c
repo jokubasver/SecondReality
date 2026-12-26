@@ -25,6 +25,8 @@ static void set_level(int c)    /* 0 = white .. 128 = picture */
     k_fade_pal(white, pic_pal, col, 32, c >> 1);
     for (i = 0; i < 32; i++)
         colp[i * 2 + 1] = col[i];
+    if (c)
+        colp[1] = 0;
 }
 
 void part_main(void)
@@ -42,7 +44,7 @@ void part_main(void)
     *c++ = CMOVE(R_BPLCON1, 0);
     *c++ = CMOVE(R_BPLCON2, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
-    colp = (u16 *)c;
+    colp = (u16 *)c;                /* (the border, colour 0, turns black at once) */
     for (i = 0; i < 32; i++)
         *c++ = CMOVE(R_COLOR00 + i * 2, 0xfff);
     for (i = 0; i < 5; i++) {
@@ -55,7 +57,6 @@ void part_main(void)
     *c++ = CWAIT_PAL;
     *c++ = CWAIT((LINE0 + H) & 0xff, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
-    *c++ = CMOVE(R_COLOR00, 0xfff);
     *c++ = CEND;
     set_level(0);
     k_set_copper(cop);
@@ -74,11 +75,4 @@ void part_main(void)
         for (i = 0; i < 32; i++)
             ((u16 *)(k_msg[1] + 4))[i] = colp[i * 2 + 1];
     }
-    /* the border goes from white to the picture's background colour */
-    cop[0] = cop[0];
-    {
-        u32 *e = c - 2;
-        *e = CMOVE(R_COLOR00, ((u16 *)colp)[1]);
-    }
-    k_waitvbl();
 }

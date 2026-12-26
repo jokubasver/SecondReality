@@ -56,6 +56,7 @@ int k_mus_playing(void);
 #define MEM_KEEP 1
 #define MEM_OLD 2                        /* previous part, freed when the next part shows */
 void *k_alloc(u32 size);                 /* MEM_PART, 8 byte aligned, cleared */
+void *k_alloc_raw(u32 size);              /* not cleared */
 void *k_alloc_tag(u32 size, int tag);
 void *k_alloc_fast(u32 size);            /* tables only the CPU uses: fast memory if there is some */
 /* a part's initialized variables that the custom chips read (gfxconv's

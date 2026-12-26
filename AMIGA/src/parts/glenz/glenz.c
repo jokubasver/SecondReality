@@ -2,7 +2,7 @@
  * GLENZ - translucent "glenz" vectors on a bouncing checkered plate.
  * Original: GLENZ/MAIN.C, ZOOMER.C, VEC.ASM (Psi).
  *
- *  1. zoomer2: the title picture is closed by bars from top and bottom
+ *  1. zoomer2: the title picture is closed by black bars from top and bottom
  *     while fading to grey (done with the copper over BEGLOGO's picture).
  *  2. the plate drops in and bounces.
  *  3. glenz object A bounces on the plate (jello), later object B joins.
@@ -380,14 +380,17 @@ static void build_copper(int b)
 static u32 t70_0;
 static int t70(void) { return (k_frames - t70_0) * 7 / 5; }
 
-/* 1. close the title picture with grey bars (ZOOMER.C zoomer2) */
+/* 1. Black bars close the title picture while it fades to grey (ZOOMER.C
+ * zoomer2); a grey strip is left, from which the plate drops. */
 static void zoomer(void)
 {
     const u8 *m = k_msg[1];
     const u8 *pic = (const u8 *)*(const u32 *)m;
     const u16 *tcol = (const u16 *)(m + 4);
-    u32 *c0 = k_alloc(160 * 4), *c;
-    int zy = 0, zya = 0, frame = 0, steps = 0, i;
+    u32 *cop[2], *c;
+    int cur = 0, zy = 0, zya = 0, frame = 0, steps = 0, i;
+    cop[0] = k_alloc(80 * 4);
+    cop[1] = k_alloc(80 * 4);
     t70_0 = k_frames;
     while (zy < 260 && !k_exit()) {
         int target = t70();
@@ -400,8 +403,7 @@ static void zoomer(void)
         }
         {
             int f = frame > 32 ? 32 : frame, top = zy / 2, bot = (125 * zy / 260) / 2;
-            u16 grey = ((30 * 15 / 63) << 8) | ((30 * 15 / 63) << 4) | (30 * 15 / 63);
-            c = c0;
+            c = cop[cur ^= 1];
             *c++ = CMOVE(R_DIWSTRT, 0x2c81);
             *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
             *c++ = CMOVE(R_DDFSTRT, 0x0038);
@@ -409,7 +411,8 @@ static void zoomer(void)
             *c++ = CMOVE(R_BPL1MOD, 0);
             *c++ = CMOVE(R_BPL2MOD, 0);
             *c++ = CMOVE(R_BPLCON0, 0x0200);
-            for (i = 0; i < 32; i++) {
+            *c++ = CMOVE(R_COLOR00, 0);
+            for (i = 1; i < 32; i++) {
                 u16 tc = tcol[i];
                 int r = (((tc >> 8) & 15) * (32 - f) + (30 * 15 / 63) * f) >> 5;
                 int g = (((tc >> 4) & 15) * (32 - f) + (30 * 15 / 63) * f) >> 5;
@@ -421,25 +424,18 @@ static void zoomer(void)
                 *c++ = CMOVE(R_BPL1PTH + i * 4, a >> 16);
                 *c++ = CMOVE(R_BPL1PTH + i * 4 + 2, a & 0xffff);
             }
-            /* top bar: grey up to line 'top', bottom bar from H-bot */
-            *c++ = CMOVE(R_COLOR00, grey);
             *c++ = CWAIT(LINE0 + top, 0x07);
             if (top < H - bot) {
                 *c++ = CMOVE(R_BPLCON0, 0x5200);
                 if (LINE0 + H - bot > 255) *c++ = CWAIT_PAL;
                 *c++ = CWAIT((LINE0 + H - bot) & 0xff, 0x07);
                 *c++ = CMOVE(R_BPLCON0, 0x0200);
-                *c++ = CMOVE(R_COLOR00, grey);
             }
             *c++ = CEND;
-            k_set_copper(c0);
+            k_set_copper(cop[cur]);
         }
         k_waitvbl();
     }
-    /* black */
-    k_set_copper(k_empty_copper);
-    k_waitvbl();
-    k_release_old();
 }
 
 /* 2. The plate drops and bounces: its rows, scaled vertically.  While it
@@ -484,18 +480,17 @@ static void show_plate(u32 *c0, int y)
     k_set_copper(c0);
 }
 
-static void plate_bounce(void)
+static u32 *plate_cop[2];
+static void plate_init(void)
 {
-    static u8 row[256];
-    int yy = 0, ya = 0, steps = 0, done = 0, i, n, b, cur = 0;
-    u32 *cop[2];
+    int i;
     plate = k_alloc(PLATE_ROWS * 2 * BPR);
     for (i = 0; i < PLATE_ROWS; i++) {
         memcpy(plate + i * 80, plate0 + i * BPR, BPR);
         memcpy(plate + i * 80 + 40, plate1 + i * BPR, BPR);
     }
     for (i = 0; i < 2; i++)
-        cop[i] = k_alloc((32 + 80 * 3) * 4);
+        plate_cop[i] = k_alloc((32 + 80 * 3) * 4);
     for (i = 0; i < 8; i++) {
         base[i][0] = plate_pal[(i & 3) * 3];
         base[i][1] = plate_pal[(i & 3) * 3 + 1];
@@ -504,6 +499,12 @@ static void plate_bounce(void)
     base_fade = 64;
     base_new = 1;
     make_palette(0);
+}
+
+static void plate_bounce(void)
+{
+    static u8 row[256];
+    int yy = 0, ya = 0, steps = 0, done = 0, i, n, b, cur = 0;
     t70_0 = k_frames;
     while (!done && !k_exit()) {
         int target = t70();
@@ -518,8 +519,10 @@ static void plate_bounce(void)
             steps++;
         }
         cur ^= 1;
-        show_plate(cop[cur], yy / 16);
+        show_plate(plate_cop[cur], yy / 16);
         k_waitvbl();
+        if (steps)
+            k_release_old();                /* the title picture */
     }
     /* the final position stays in the buffers */
     n = plate_rows(yy / 16, row);
@@ -666,10 +669,6 @@ void part_main(void)
 
     init_edges();
     k_hold_old();
-    while (!k_exit() && k_mus_plus() < -19 && !k_mus_after(2, 45))
-        k_waitvbl();
-    k_mus_frame = 0;
-    zoomer();
     for (b = 0; b < 3; b++) {
         scr[b].buf = k_alloc(PL * 5);
         scr[b].cop = k_alloc(80 * 4);
@@ -678,6 +677,11 @@ void part_main(void)
         build_copper(b);
     }
     va_screen(&lines, STRIDE, MIDDLE);
+    plate_init();
+    while (!k_exit() && k_mus_plus() < -19 && !k_mus_after(2, 45))
+        k_waitvbl();
+    k_mus_frame = 0;
+    zoomer();
     plate_bounce();
     while (!k_exit() && k_mus_frame < 333)
         k_waitvbl();
