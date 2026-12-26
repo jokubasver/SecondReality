@@ -3,7 +3,8 @@
  * per tick and channel u16 period, u8 volume, u8 on, u16 n, n samples.
  * See README; tools/host/muscheck.py compares it with ringmix.py.
  *
- *   musplay bank.smp stream.str out.bin [1 = mix at the end of the tick] */
+ *   musplay bank.smp stream.str out.bin [1 = mix at the end of the tick]
+ *           [bank.trim: destroy the parts of the bank the kernel frees] */
 #include <stdio.h>
 #include <stdlib.h>
 #include <malloc.h>
@@ -15,6 +16,7 @@ extern unsigned int unlz_asm(const void *, void *);
 unsigned int k_unpack(const void *p, void *d) { return unlz_asm(p, d); }
 u8 *k_ramdisk;
 void *k_whd_resload;
+int k_music_there(u32 upto) { (void)upto; return 1; }
 
 static struct { int on; u32 p, left; u32 lc, len; u32 rem; u16 per; u8 vol; } pa[4];
 
@@ -41,6 +43,9 @@ int main(int argc, char **argv)
     FILE *o = fopen(argv[3], "wb");
     int late = argc > 4, c, t;
     void *bank = load(argv[1]), *str = load(argv[2]);
+    int order = 999, bytes = 0;
+    FILE *trim = argc > 5 ? fopen(argv[5], "r") : NULL;
+    if (trim && fscanf(trim, "%d %d", &order, &bytes) != 2) order = 999;
     map(0xdff000, 0x1000); map(0xbfd000, 0x2000); map(0x10000, 0x8000);
     k_music_init();
     k_music_start(bank, str);
@@ -49,6 +54,10 @@ int main(int argc, char **argv)
         if (need_chunk >= 0) k_music_slow();
         k_music_tick();
         if (!playing) break;
+        while (k_mus_order >= order) {
+            memset((u8 *)bank + bytes, 0x55, malloc_usable_size(bank) - bytes);
+            if (fscanf(trim, "%d %d", &order, &bytes) != 2) order = 999;
+        }
         /* phases 1 and 2 as Paula sees them */
         for (c = 0; c < 4; c++) {
             u8 bit = 1 << c;

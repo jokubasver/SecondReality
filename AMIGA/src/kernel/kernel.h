@@ -18,6 +18,9 @@ extern volatile u32 k_frames;            /* VBL counter (50 Hz) */
 /* Waits for the next vertical blank; returns frames passed since the
  * previous call (at least 1).  Equivalent of dis_waitb(). */
 int k_waitvbl(void);
+#ifdef SCENES
+void k_scene_color1(u16 c);             /* see scene.c */
+#endif
 #ifdef FPSSTAT
 void k_stat(int fields);                 /* counts a picture that took so long */
 #endif

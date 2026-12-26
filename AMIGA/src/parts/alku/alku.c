@@ -35,6 +35,9 @@ static void vbl(void)
     int i;
     for (i = 0; i < ncolors; i++)
         COLOR(i) = colors[i];
+#ifdef SCENES
+    if (ncolors > 1) k_scene_color1(colors[1]);
+#endif
     if (mode == 1) {
         /* X = first visible pixel in the buffer (16 pixel pad on the left);
          * the fetch starts one word early (DDFSTRT 0x30) */

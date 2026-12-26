@@ -184,6 +184,16 @@ int k_loader_queue(int disk, u32 offset, u32 len, void *dest, volatile int *done
     return 0;
 }
 
+/* the bytes still to come of the request with this flag */
+u32 k_loader_left(volatile int *done)
+{
+    int i;
+    for (i = q_head; i != q_tail; i = (i + 1) % QSIZE)
+        if (queue[i].done == done)
+            return queue[i].len;
+    return 0;
+}
+
 int k_loader_busy(void) { return q_head != q_tail; }
 int k_loader_current_disk(void) { return L.disk; }
 

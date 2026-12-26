@@ -91,6 +91,9 @@ void k_level3(void)
         INTREQ = INTF_VERTB;
         INTREQ = INTF_VERTB;
         k_frames++;
+#ifdef SCENES
+        k_scene_time();
+#endif
         if (k_vbl_hook)
             k_vbl_hook();
 #ifdef DEBUG
@@ -258,7 +261,7 @@ void k_release_old(void)
 void k_set_copper(const void *list)
 {
     cur_copper = list;
-    COP1LC = (u32)list;
+    COP1LC = (u32)SCENE(list);
     DMACON = DMAF_SETCLR | DMAF_RASTER;    /* k_blank switches it off */
     if (old_pending && !old_hold) {
         if (k_get_sr() & 0x700) {
@@ -423,7 +426,7 @@ void *k_alloc_tag(u32 size, int tag)
         /* the previous part's display is still up: blank it to get its
          * memory back */
         cur_copper = k_empty_copper;
-        COP1LC = (u32)k_empty_copper;
+        COP1LC = (u32)SCENE(k_empty_copper);
         k_waitvbl();
         k_mem_free_tag(MEM_OLD);
         old_pending = 0;
@@ -569,6 +572,15 @@ const u8 *k_file_in_ram(int id)
     return k_ramdisk && (d->flags & 1) ? k_ramdisk + (u32)(d->disk - 1) * 901120 + d->offset : 0;
 }
 
+/* an entry to use; 4: the music has the file already, but it is still being
+ * loaded (k_music_play) */
+static int vacant(int i)
+{
+    if (pre[i].state == 4 && pre[i].done)
+        pre[i].state = 0;
+    return pre[i].state == 0;
+}
+
 /* Starts pending preloads for which there is memory now (in order). */
 static void preload_kick(void)
 {
@@ -593,7 +605,7 @@ void k_preload(int id)
 {
     int i;
     for (i = 0; i < MAXPRE; i++) {
-        if (pre[i].state == 0) {
+        if (vacant(i)) {
             pre[i].id = id;
             pre[i].state = 1;
             pre[i].done = 0;
@@ -610,7 +622,7 @@ void k_preload_after(int id)
     int i;
     if (k_file_in_ram(id)) return;
     for (i = 0; i < MAXPRE; i++) {
-        if (pre[i].state == 0) {
+        if (vacant(i)) {
             pre[i].id = id;
             pre[i].state = 3;
             pre[i].done = 0;
@@ -624,7 +636,7 @@ void k_preload_after(int id)
 void k_preload_reserve(int id)
 {
     int i;
-    for (i = 0; pre[i].state; i++)
+    for (i = 0; !vacant(i); i++)
         ;
     pre[i].id = id;
     pre[i].state = 3;
@@ -668,7 +680,7 @@ static void wait_done(volatile int *done)
 #ifndef DEBUG_OVERLAY
     if (waited) {
         k_waitvbl();
-        COP1LC = (u32)cur_copper;
+        COP1LC = (u32)SCENE(cur_copper);
     }
 #endif
 }
@@ -683,7 +695,7 @@ void *k_load_ex(int id, u32 extra, int tag)
     if (total < d->packed + 8) total = d->packed + 8;
     if (total < d->size + extra) total = d->size + extra;
     for (i = 0; i < MAXPRE; i++) {
-        if (pre[i].state && pre[i].id == id) {
+        if (pre[i].state && pre[i].state != 4 && pre[i].id == id) {
             if (pre[i].state == 1 || pre[i].state == 3) {
                 /* not started (no memory yet, or deferred): load it directly */
                 pre[i].state = 0;
@@ -801,6 +813,9 @@ void k_run_part(int id)
     k_vbl_hook = NULL;
     k_copper_hook = NULL;
     PHASE(0x50000000 | id);
+#ifdef SCENES
+    k_scene_start(id);
+#endif
     k_call((void (*)(void))(cpu + h->entry), cpu == img ? 0 : fast_base + FASTPART);
     fast_pos = 0;
     PHASE(0x5f000000 | id);
@@ -879,13 +894,36 @@ void k_music_free_bank(int slot)
     music_bank[slot] = NULL;
 }
 
+/* A song (never packed) starts when the first tracks of the disk are there:
+ * they last for a minute.  Has the player's file been loaded up to here? */
+static struct { volatile int *done; u32 size; } song;
+
+int k_music_there(u32 upto)
+{
+    u32 left = song.done && !*song.done ? k_loader_left(song.done) : 0;
+    if (!left) song.done = 0;
+    return song.size - left >= upto || !left;
+}
+
 void k_music_play(int slot, int stream_id)
 {
+    int i;
     k_music_stop();
     if (music_stream)
         k_free(music_stream);
     music_stream = NULL;
-    if (!k_file_in_ram(stream_id))
+    song.done = 0;
+    for (i = 0; i < MAXPRE; i++)
+        if (pre[i].state == 2 && pre[i].id == stream_id) {
+            song.size = k_dir[stream_id].packed;
+            song.done = &pre[i].done;
+            while (!k_music_there(8192))
+                ;
+            music_stream = pre[i].buf;
+            pre[i].buf = NULL;
+            pre[i].state = 4;
+        }
+    if (!music_stream && !k_file_in_ram(stream_id))
         music_stream = k_load_ex(stream_id, 0, MEM_KEEP);
     PHASE(0x60000000 | stream_id);
     k_music_start(music_bank[slot], music_stream ? music_stream : k_file_in_ram(stream_id));
@@ -981,7 +1019,7 @@ static void show_msg(int n, u16 bg)
     *c++ = CWAIT(0x2c + 120 + KMSG_H, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     *c++ = CEND;
-    COP1LC = (u32)cop;
+    COP1LC = (u32)SCENE(cop);
 }
 
 /* Makes sure disk n is in a drive, asking for it if necessary.  Music
@@ -1005,7 +1043,7 @@ void k_need_disk(int n)
     }
     if (shown) {
         k_waitvbl();
-        COP1LC = (u32)prev;
+        COP1LC = (u32)SCENE(prev);
     }
 }
 

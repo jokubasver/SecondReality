@@ -156,7 +156,11 @@ static void kick(void)
  * jumps to the picture's list itself, in line SWITCH.  (Not by COPJMP1 from
  * here: a copper restart by the CPU while the blitter is running can damage
  * the blitter's pointers, and it goes on writing somewhere else.) */
+#ifdef SCENES
+#define SWITCH 0x2b                     /* (just below the line of scene.c) */
+#else
 #define SWITCH 0x20
+#endif
 static u32 *cop_switch;
 
 static void vbl(void)

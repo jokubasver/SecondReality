@@ -262,7 +262,7 @@ void part_main(void)
             tick70();
             ph++;
         }
-        if (curpal == 5) break;
+        if (curpal == 4) break;         /* (PLZ.C has one more; not so the demo that was released) */
         if (newpal) {                   /* a whole picture in new colours */
             struct list *a = back;
             newpal = 0;

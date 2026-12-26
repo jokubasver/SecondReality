@@ -77,8 +77,20 @@ extern volatile u8 k_mixing;
 void k_mem_init(void);
 void k_mem_free_tag(int tag);
 const u8 *k_file_in_ram(int id);
+int k_music_there(u32 upto);
+u32 k_loader_left(volatile int *done);
 
 int k_get_sr(void);
 void kmain(void);
+
+/* test versions with a line that names the part (scene.c) */
+#ifdef SCENES
+const void *k_scene_list(const void *part);
+void k_scene_start(int id);
+void k_scene_time(void);
+#define SCENE(list) k_scene_list(list)
+#else
+#define SCENE(list) (list)
+#endif
 
 #endif

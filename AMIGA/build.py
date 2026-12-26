@@ -103,11 +103,11 @@ def build_music():
 
 def build_kernel(defs):
     srcs = [os.path.join(ROOT, 'src/kernel', x) for x in
-            ('start.S', 'kernel.c', 'loader.c', 'music.c', 'lib.c', 'sintab.c', 'demo.c', 'panic.c', 'gfx.c', 'math.S', 'unlz.S', 'mixer.c', 'mixasm.S')]
+            ('start.S', 'kernel.c', 'loader.c', 'music.c', 'lib.c', 'sintab.c', 'demo.c', 'panic.c', 'gfx.c', 'math.S', 'unlz.S', 'mixer.c', 'mixasm.S', 'scene.c')]
     objs = compile_dir(srcs, os.path.join(B, 'obj/kernel'), defs)
     elf = os.path.join(B, 'kernel.elf')
     run([LD, '--no-warn-rwx-segments', '-z', 'noexecstack', ] +
-        ([] if '--release' in sys.argv and not os.environ.get('MEMSTAT') and not os.environ.get('FPSSTAT') else ['--defsym=_klimit=0xAE00']) +   # test kernels: 4.5 KB of stack
+        ([] if '--release' in sys.argv and not os.environ.get('MEMSTAT') and not os.environ.get('FPSSTAT') and not os.environ.get('SCENES') else ['--defsym=_klimit=' + os.environ.get('KLIMIT', '0xAE00')]) +   # test kernels: 4.5 KB of stack
         ['-T', os.path.join(ROOT, 'tools/kernel.ld'), '-o', elf] + objs)
     run([OBJCOPY, '-O', 'binary', elf, os.path.join(B, 'kernel.bin')])
     return elf
@@ -253,6 +253,8 @@ def main():
         defs.append('-DFPSSTAT')
     if os.environ.get('MEMSTAT'):
         defs.append('-DMEMSTAT')
+    if os.environ.get('SCENES'):
+        defs.append('-DSCENES')
     if os.environ.get('OVERLAY'):
         defs.append('-DDEBUG_OVERLAY')
     if a.test:

@@ -180,7 +180,7 @@ int k_mus_playing(void) { return playing; }
 void k_music_slow(void)
 {
     int c = need_chunk;
-    if (c >= 0 && stream) {
+    if (c >= 0 && stream && k_music_there(stream->chunk[c + 1])) {
         k_unpack((const u8 *)stream + stream->chunk[c], chunkbuf(cur_buf ^ 1));
         ready_chunk = c;
         need_chunk = -1;

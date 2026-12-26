@@ -20,6 +20,7 @@ Test builds:
                                                        # music N from order O
     python3 build.py --skip-intro                      # start at PAM
     OVERLAY=1 python3 build.py ...                     # loader/phase overlay
+    SCENES=1 python3 build.py --release                # number and name of the part and the time above the picture
     FPSSTAT=1 XDEFS=FPSN=200 python3 build.py --release  # log of the frame rates at 0x100 (see k_stat)
 
 `tools/emu.sh disk.adf prefix t1 t2 ...` runs FS-UAE (A500, 1 MB chip)
@@ -111,9 +112,10 @@ sync calls (`dis_musplus`, `dis_sync`, frame counters) are kept.
 - Phase-inverted sample copies (the S3Ms' Dolby Surround trick) are played
   as the original sample.
 - Samples are resampled to fit the budget (MUSIC0 200 KB, MUSIC1 320 KB)
-  and normalised, with Paula volume compensating.  The MUSIC1 bank keeps
-  the samples heard until late in the song first and is cut at order 92,
-  which makes room for the last parts.
+  and normalised, with Paula volume compensating.  Each place a song is
+  started from has a bank of its own, ordered by when a sample is heard
+  last; the kernel frees its end bit by bit while the song goes on, which
+  makes room for the parts (`k_music_trims`).
 - The audio filter ("LED") is switched off.  The A500 has a second low-pass
   at 4.4 kHz that is always on; the samples' treble is raised to make up for
   it (`EMPHASIS` in `s3m2paula.py`).
@@ -129,26 +131,26 @@ of a 68000's time on average and up to 90 %, so it is for accelerators.
 Everything is timed by the music like the original; effects that ran at
 70 frames per second on VGA are scaled to the Amiga's 50.
 
-| part | Amiga version |
-|------|---------------|
-| ALKU | horizon pictures and the scrolling texts, 50 fps |
-| U2A | vector animation: outlines and shades worked out when building, played with blitter lines and one fill per plane; 50 fps |
-| PAM | the explosion animation, unpacked band by band |
-| BEGLOGO | title picture from white |
-| GLENZ | zoomer, plate, glenz vectors (blitter XOR fill, blits queued by interrupt); 50 fps with one object, 25 with both |
-| TUNNELI | dot tunnel, code made for each ring size and pixel position: about 47 fps |
-| TECHNO | interference circles, beat columns, bars made of one line by the copper, the troll; 50 fps |
-| PANICEND | the dot and the fade |
-| MNTSCRL | text lighting up the landscape, code for each cell; 50 fps |
-| LNS&ZOOM | reveal, lens (2x2 cells, 25 fps), rotozoomer (4x5 cells collected by the blitter, 50 fps) |
-| PLZPART | copper plasma in 12 bit colour (almost 50 fps), textured plasma cube (25-34 fps) |
-| MINVBALL | 512 bouncing balls with shadows, copper floor; 25 fps |
-| RAYSCRL | sword reflections as colours of their own, only changed pixels are drawn, on the original's pace |
-| 3DSINFLD | voxel waves: copper chunky, half of the columns in each frame; 50 fps |
-| JPLOGO | the picture at 13 widths, copper modulos do the bounce, sprites the outline; 50 fps |
-| U2E | vector animation: the city, 25 fps |
-| ENDLOGO | Future Crew picture |
-| CRED | the 21 credit screens, hardware scrolling; 50 fps |
-| ENDSCRL | hires 2 plane end scroller, 50 fps |
+|   | part | Amiga version |
+|---|------|---------------|
+| 01 | ALKU | horizon pictures and the scrolling texts, 50 fps |
+| 02 | U2A | vector animation: outlines and shades worked out when building, played with blitter lines and one fill per plane; 50 fps |
+| 03 | PAM | the explosion: 39 pictures, each with its own 15 colours, unpacked before; every one is shown, in time with the original |
+| 04 | BEGLOGO | title picture from white; stays until music 1 is at the right place |
+| 05 | GLENZ | bars closing over the title, plate, glenz vectors (blitter XOR fill, blits queued by interrupt); 50 fps with one object, 25 with both |
+| 06 | TUNNELI | dot tunnel, code made for each ring size and pixel position (while the first rings are far away): about 47 fps |
+| 07 | TECHNO | rings, interference circles, beat columns, bars made of one line by the copper with a trail of three earlier pictures, the troll; 50 fps |
+| 08 | PANICEND | the dot and the fade |
+| 09 | MNTSCRL | text lighting up the landscape, code for each cell; 50 fps |
+| 10 | LNS&ZOOM | reveal, lens (2x2 cells, 25 fps), rotozoomer (4x5 cells collected by the blitter, 50 fps) |
+| 11 | PLZPART | copper plasma in 12 bit colour, three palettes (almost 50 fps), textured plasma cube (25-34 fps) |
+| 12 | MINVBALL | 512 bouncing balls with shadows, copper floor; 25 fps |
+| 13 | RAYSCRL | sword reflections as colours of their own, only changed pixels are drawn, on the original's pace |
+| 14 | 3DSINFLD | voxel waves: copper chunky, half of the columns in each frame; 50 fps |
+| 15 | JPLOGO | the picture at 13 widths, copper modulos do the bounce, sprites the outline; 50 fps |
+| 16 | U2E | vector animation: the city, key frames closer together where straight motion between them would be wrong; 17-25 fps, mostly 25 |
+| 17 | ENDLOGO | Future Crew picture |
+| 18 | CRED | the 21 credit screens, hardware scrolling; 50 fps |
+| 19 | ENDSCRL | hires 2 plane end scroller, 50 fps |
 
-The frame rates are those of an A500 with 1 MB of chip memory.
+The numbers are those of a `SCENES=1` build.  The frame rates are those of an A500 with 1 MB of chip memory.
