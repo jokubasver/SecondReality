@@ -4,6 +4,7 @@ Second Reality - Amiga OCS/ECS port, WHDLoad install
 Files:
   SecondReality.slave   WHDLoad slave
   disk.1, disk.2        the two disk images (same as the ADFs)
+  disk.3                files of the music option below
 
 Start from a shell with:
   WHDLoad SecondReality.slave
@@ -13,27 +14,24 @@ WHDLoad project icon, name it SecondReality.info and set its tooltype
 Slave=SecondReality.slave.
 
 Requirements:
-  - WHDLoad 10 or newer
+  - WHDLoad 17 or newer
   - 1 MB chip memory (the demo is written for 1 MB chip, OCS/ECS)
-  - about 2.5 MB of other memory (both disk images are kept in memory, so
-    the demo never waits for a disk, plus room for the two options below)
+  - about 2.8 MB of other memory (the disk images are kept in memory, so the
+    demo never waits for a disk, plus room for the two options below)
 
 Both options are off by default; the demo then runs as it does on a plain
 Amiga 500.
 
-Music (setting "Music" in the WHDLoad window, WHDLoad 17 or newer; or the
-tooltype CUSTOM1):
-  4 voices (Paula)          as on the floppy version (CUSTOM1=0, default)
-  8 voices 16.5 kHz         all 8 voices of the original music, mixed by the
-                            CPU (CUSTOM1=1): needs a fast CPU (PiStorm,
-                            68040/060, fast 68030)
-  8 voices 8.3 kHz          the same at a lower rate, for slower
-                            accelerators (CUSTOM1=2)
-With 8 voices the mixer works from a copy of the samples in
-fast memory (part of the memory the slave asks WHDLoad for).
+Music (setting in the WHDLoad window, or the tooltype CUSTOM1):
+  Standard                  as on the floppy version (CUSTOM1=0, default):
+                            4 voices on Paula, and up to 8 in the scenes
+                            that leave the CPU time to mix them
+  All 8 voices              all 8 voices of the original music, all the time
+                            (CUSTOM1=1): needs an accelerator, best together
+                            with Effects in Fast RAM
 
-Effects in Fast RAM (checkbox in the WHDLoad window, WHDLoad 17 or newer; or
-the tooltype CUSTOM2=1):
+Effects in Fast RAM (checkbox in the WHDLoad window, or the tooltype
+CUSTOM2=1):
   The effects' code, variables and tables run from fast memory.  Without it
   everything is in chip memory, which an accelerator cannot read any faster
   than an Amiga 500 does.  Use it with a PiStorm or any accelerator with

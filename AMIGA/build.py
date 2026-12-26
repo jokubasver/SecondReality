@@ -247,10 +247,6 @@ def main():
     defs = [] if a.release else ['-DDEBUG']
     if a.skip_intro:
         defs.append('-DSKIP_INTRO')
-    if os.environ.get('MIXBENCH'):
-        defs.append('-DMIXBENCH')
-    if os.environ.get('V3PROF'):
-        defs.append('-DV3PROF=' + os.environ['V3PROF'])
     for x in os.environ.get('XDEFS', '').replace('+', ' ').split():
         defs.append('-D' + x)
     if os.environ.get('FPSSTAT'):

@@ -1,6 +1,16 @@
-Host test harness for the VISU engine port (src/common/visu3d.c):
-the engine is compiled natively with a stub kernel.h and C versions of
-v3xform.S and v3poly.S (xform.c).  u2a_main.c and u2e_main.c write the
-polygons to polys.txt, u2a_img.c draws frames.
+Code of the port run on the build machine.
 
-  gcc -O1 -I tools/host -I src/common -I build/gen tools/host/u2e_main.c tools/host/xform.c -o /tmp/vis
+vadump.c, visu3d.c (src/common), xform.c
+    the VISU 3D engine: tools/vecanim.py compiles and runs it to get the
+    polygons of U2A and U2E
+vaplay.c
+    the vector animation player's data check, see tools/vacheck.py
+u2a_main.c, u2e_main.c, u2a_img.c
+    the VISU engine by itself: polygons to polys.txt, pictures
+      gcc -O1 -I tools/host -I src/common -I build/gen \
+        tools/host/u2e_main.c tools/host/xform.c -o /tmp/vis
+musplay.c, muscheck.sh
+    the music player and mixer of the kernel (the real 68000 code) in
+    qemu-m68k with a model of Paula: writes the samples every channel plays,
+    to compare with tools/ringmix.py.  Needs qemu-user and the m68k libc.
+      tools/host/muscheck.sh out.bin mus1_0

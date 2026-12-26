@@ -2,10 +2,12 @@
 
 # Where the part on the screen leaves the CPU time for it, the music gets more
 # than Paula's 4 voices: first-last order:voices to add:percent of the CPU
-MIX0 = ('0-3:4:60,13-17:2:35/'          # ALKU's first texts, BEGLOGO
-        '25-43:4:65,44-255:4:60')       # ENDLOGO and CRED, ENDSCRL
-MIX1 = ('20-38:2:40,39-41:2:35,'        # TECHNO, PANIC
-        '42-44:2:40,96-255:2:40')       # MNTSCRL, JPLOGO
+MIX0 = ('0-3:4:60,13-17:2:35/'              # ALKU's first texts, BEGLOGO
+        '18-24:2:15,'                       # U2E
+        '25-43:4:65,44-255:4:60')           # ENDLOGO and CRED, ENDSCRL
+MIX1 = ('20-38:2:40,39-41:2:35,'            # TECHNO, PANIC
+        '42-44:2:40,86-90:2:25,'            # MNTSCRL, WATER
+        '96-255:2:40')                      # JPLOGO
 
 # name, module, stream start orders, sample budget, extra converter options
 MUSIC = [
