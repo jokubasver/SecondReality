@@ -15,9 +15,10 @@
  * lines of the next picture.
  *
  * Streams, per key frame:
- *   pal     n << 4 | step, n * { index << 4 | r, g << 4 | b },
- *           per plane { first word, words, first row, rows } (area with dots);
- *           step = screen refreshes between pictures on a plain A500
+ *   pal     n << 4 | fields - 1 << 1 | step - 1, n * { index << 4 | r,
+ *           g << 4 | b }, per plane { first word, words, first row, rows }
+ *           (area with dots); fields to the next key frame; step = screen
+ *           refreshes between pictures on a plain A500
  *   edges   n (255: + the next byte), n * way down the list to the next edge
  *           that ends (0 = 255 more; the last edge takes its place),
  *           { planes << 4 | n, n * { point, point } } new edges, 0
@@ -53,10 +54,10 @@ static struct va_pt pt[MAXPT + 3];
 static u16 way[MAXPT];                      /* to the next key frame */
 static struct va_edge edge[MAXEDGE];
 static u16 list[MAXEDGE * 8];
-static struct va_tab tab;
+static struct va_tab *tabs[8], *tab;        /* by fields between key frames */
 static struct va_scr scr;
 static u16 pal[16];
-static int nedge, npt, key, sub, step, stride;
+static int nedge, npt, key, sub, step, fields, stride;
 static u32 at;                              /* field the points are at */
 
 struct rect { u8 x, w, y, h; };
@@ -195,7 +196,9 @@ static void next_key(void)
     /* colours, areas */
     s = s_pal;
     n = *s >> 4;
-    step = *s++ & 15;
+    step = (*s & 1) + 1;
+    fields = (*s++ >> 1 & 7) + 1;
+    tab = tabs[fields - 1];
     while (n--) {
         pal[s[0] >> 4] = ((s[0] & 15) << 8) | s[1];
         s += 2;
@@ -254,10 +257,10 @@ static void next_key(void)
                 w = s[4] << 8 | s[5];
                 s += 2;
             } else {
-                w += tab.change[s[3]];
+                w += tab->change[s[3]];
             }
             *q = w;
-            p->speed = tab.speed_x[(w >> 8) & 255] + tab.speed_y[w & 255];
+            p->speed = tab->speed_x[(w >> 8) & 255] + tab->speed_y[w & 255];
             s += 4;
         }
         if (i) break;
@@ -265,7 +268,7 @@ static void next_key(void)
     s_pts = s;
     /* where they go */
     if (npt)
-        s_moves = va_moves(s_moves, pt, way, npt, &tab);
+        s_moves = va_moves(s_moves, pt, way, npt, tab);
 }
 
 static void move(int n)
@@ -283,9 +286,9 @@ static int advance(u32 f)
 {
     int n = f - at;
     at = f;
-    while (n >= A.fields - sub) {
-        move(A.fields - sub);
-        n -= A.fields - sub;
+    while (n >= fields - sub) {
+        move(fields - sub);
+        n -= fields - sub;
         if (++key >= A.keys - 1)
             return 0;
         next_key();
@@ -299,20 +302,25 @@ static int advance(u32 f)
 /* -------------------------------------------------------------- pictures */
 void va_init(const struct va_anim *a)
 {
-    int i;
+    int i, f;
     A = *a;
     stride = A.planes * 40;
     s_pal = A.pal;
     s_pts = A.pts;
     s_edges = A.edges;
     s_moves = A.moves;
-    for (i = 0; i < 256; i++) {
-        int v = i - 128, r = v < 0 ? -(A.fields >> 1) : A.fields >> 1;
-        scr.row[i] = i * stride;
-        tab.speed_x[i] = (u32)((v * 128 + r) / A.fields) << 16;
-        tab.speed_y[i] = (v * 256 + r) / A.fields;
-        tab.change[i] = ((s8)i >> 4) * 256 + ((s8)(i << 4) >> 4);
+    for (f = 1; f <= 8; f++) {
+        if (!(A.durations >> (f - 1) & 1) && f > 1) continue;
+        tab = tabs[f - 1] = k_alloc(sizeof(*tab));
+        for (i = 0; i < 256; i++) {
+            int v = i - 128, r = v < 0 ? -(f >> 1) : f >> 1;
+            tab->speed_x[i] = (u32)((v * 128 + r) / f) << 16;
+            tab->speed_y[i] = (v * 256 + r) / f;
+            tab->change[i] = ((s8)i >> 4) * 256 + ((s8)(i << 4) >> 4);
+        }
     }
+    for (i = 0; i < 256; i++)
+        scr.row[i] = i * stride;
     for (i = 0; i < 320; i++)
         scr.column[i] = (u32)((i & 15) << 12 | 0x0b4a) << 16 | (i >> 4) * 2;
     nedge = npt = 0;

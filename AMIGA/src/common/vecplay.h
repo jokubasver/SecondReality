@@ -6,7 +6,7 @@
 struct va_anim {
     const u8 *pal, *pts, *edges, *moves;    /* streams from tools/vecanim.py */
     s16 keys;                               /* key frames */
-    s16 fields;                             /* screen refreshes from one to the next */
+    s16 durations;                          /* bit n: some last n + 1 refreshes */
     s16 planes, h;
 };
 

@@ -67,7 +67,7 @@ static void to_white(int white)
 void part_main(void)
 {
     static const struct va_anim anim = {
-        u2e_pal, u2e_pts, u2e_edges, u2e_moves, U2E_KEYS, U2E_FIELDS, 4, H
+        u2e_pal, u2e_pts, u2e_edges, u2e_moves, U2E_KEYS, U2E_DURATIONS, 4, H
     };
     u32 *lb, *c, t0;
     int i;
