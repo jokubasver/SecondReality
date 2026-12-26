@@ -20,8 +20,10 @@
 #define BPR 48                  /* lens screen: 2 word margin on each side */
 #define PL (BPR * 200)
 #define LINE0 0x48
-#define ZLINES 5               /* zoomer: 80 x 40 cells of 4 x 5 pixels */
-#define ZROWS 40
+#ifndef ZLINES
+#define ZLINES 5               /* zoomer: 80 x 40 cells of 4 x 5 pixels (4 x 4 would be 45 fps) */
+#endif
+#define ZROWS (200 / ZLINES)
 #define ZTOP LINE0
 #define ZPL (40 * ZROWS)
 
@@ -330,14 +332,14 @@ static void zoom_view(const s16 *p, u16 *c)
         zoom_patch(TURN(u0), TURN(v0), TURN(du), TURN(dv), z.umask, (u16)(-1 << sh));
         k_flush_cache();
     }
-    /* A row is 5 / 2 of the original's 100, which are 307 / 256 as far apart
-     * as the columns; the first one is the middle of 1 and 3.5 */
+    /* A row is ZLINES / 2 of the original's 100, which are 307 / 256 as far
+     * apart as the columns; the first one is the middle of 1 and the next */
     ru = (xa * 307) >> 8;
     rv = (ya * 307) >> 8;
-    z.u = u + 80 * ya + ru + (ru >> 1) + (ru >> 2);
-    z.v = v - 80 * xa + rv + (rv >> 1) + (rv >> 2);
-    ru = ru * 2 + (ru >> 1);
-    rv = rv * 2 + (rv >> 1);
+    z.u = u + 80 * ya + ru / 2 + ru * ZLINES / 4;
+    z.v = v - 80 * xa + rv / 2 + rv * ZLINES / 4;
+    ru = ru * ZLINES / 2;
+    rv = rv * ZLINES / 2;
     z.du1 = ru + ya;
     z.dv1 = rv - xa;
     z.du2 = ru - ya;
@@ -429,13 +431,14 @@ static void part3(void)
         for (r = 0; r < ZROWS; r++) {
             int l = ZTOP + r * ZLINES;
             if (r) {
+                if (l == 256) *c++ = CWAIT_PAL;
                 *c++ = CWAIT(l & 0xff, 0x07);
                 *c++ = CMOVE(R_BPLCON1, r & 1 ? 0x22 : 0);
                 *c++ = CMOVE(R_BPL1MOD, -40);
                 *c++ = CMOVE(R_BPL2MOD, -40);
             }
             l += ZLINES - 1;
-            if (l >= 256 && l < 256 + ZLINES) *c++ = CWAIT_PAL;
+            if (l >= 256 && l < 256 + ZLINES - 1) *c++ = CWAIT_PAL;
             *c++ = CWAIT(l & 0xff, 0x07);
             *c++ = CMOVE(R_BPL1MOD, 0);
             *c++ = CMOVE(R_BPL2MOD, 0);

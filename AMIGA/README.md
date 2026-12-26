@@ -83,6 +83,8 @@ Release files are in `dist/`; the `_scenes` disks are the `SCENES=1` build.
   (`valine.h`); `visu3d.c`, the VISU 3D engine, only runs when building.
 - `tools`: converters (S3M to Paula, pictures, VISU scenes to vector
   animations), the packer, the disk image writer, emulator scripts;
+  `vacheck.py` compares the pictures of the vector animations with what the
+  68000 code decodes;
   `tools/host` runs code of the port natively or in qemu for testing.
 
 ## Music
@@ -96,19 +98,24 @@ sync calls (`dis_musplus`, `dis_sync`, frame counters) are kept.
   analysed in 24 frequency bands, and a search over the whole song finds the
   choice whose loudness in each band and ear stays closest to the full mix,
   so voices that others mask are dropped first.  Leaving out a note, cutting
-  it short or starting it late costs extra.
+  it short or starting it late costs extra, playing only some notes of a line
+  even more, and drums count four times.
 - More than 4 voices (`tools/ringmix.py`, `src/kernel/mixer.c`,
-  `mixasm.S`): where the part on the screen leaves the CPU time for it (`MIX0`
-  and `MIX1` in `tools/manifest.py`), up to four more voices are mixed.  A
+  `mixasm.S`): up to four more voices are mixed, as many as the part on the
+  screen leaves the CPU time for (`MIX0` and `MIX1` in `tools/manifest.py`:
+  how many, and percent of the CPU; 12 % in the busiest parts).  A
   Paula channel then loops over a 1 KB ring into which the CPU writes, every
   music tick, exactly the samples Paula plays in the next one: the tick timer
   and Paula run from the same clock, so that number is known when building.
   There are no audio interrupts, and voices join a running ring without a
   gap.  The channel runs at the rate of its faster voice, which is copied
-  sample by sample at full quality; only its partner is resampled.
+  sample by sample at full quality; only its partner is resampled.  In the
+  parts marked `cheap` the partner gets every second sample of the ring only
+  (28 cycles per sample for both voices), and two drums of the same rate are
+  added four samples at a time (10 cycles per sample).
 - Everything the player does is decided when building; `ringmix.render()`
-  gives the same samples as the player.  `tools/host/muscheck.sh` runs the
-  real player in qemu to check that.
+  gives the same samples as the player.  `tools/host/muscheck.py` runs the
+  real player in qemu and compares every sample.
 - Phase-inverted sample copies (the S3Ms' Dolby Surround trick) are played
   as the original sample.
 - Samples are resampled to fit the budget (MUSIC0 200 KB, MUSIC1 320 KB)

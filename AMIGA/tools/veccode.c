@@ -7,8 +7,8 @@
  * filled and cleared in the box around everything that has a dot in it.
  * Simulated annealing over all tracks.
  *
- * in:  tracks, planes, pictures; per track: first, last picture;
- *      per picture: boxes n, n * { track, x0, x1 (words), y0, y1 },
+ * in:  tracks, planes, pictures, every; per track: first, last picture;
+ *      per every-th picture: boxes n, n * { track, x0, x1 (words), y0, y1 },
  *      pairs n, n * { track, track, cost per plane }  (track -1 = black)
  * out: a number per track
  */
@@ -19,7 +19,7 @@
 
 struct box { int t, x0, x1, y0, y1; };
 struct pair { int a, b, w; };
-static int nt, planes, np;
+static int nt, planes, np, every;
 static int *from, *to, *code;
 static struct box **box; static int *nbox;
 static struct pair **pr; static int *npr;
@@ -56,7 +56,7 @@ int main(int argc, char **argv)
     int i, j, k, n, it, rounds = argc > 1 ? atoi(argv[1]) : 400000;
     double *cur, *was, T, total = 0;
     int *best; double bestc;
-    nt = get(); planes = get(); np = get(); n = 1 << planes;
+    nt = get(); planes = get(); np = get(); every = get(); n = 1 << planes;
     from = calloc(nt, 4); to = calloc(nt, 4); code = calloc(nt, 4); best = calloc(nt, 4);
     for (i = 0; i < nt; i++) { from[i] = get(); to[i] = get(); }
     box = calloc(np, sizeof(*box)); nbox = calloc(np, 4);
@@ -102,6 +102,8 @@ int main(int argc, char **argv)
         if (nc && j < nt) continue;
         code[a] = c;
         for (i = 0; i < nc; i++) code[ch[i]] = old;
+        lo = (lo + every - 1) / every;
+        hi /= every;
         for (k = lo; k <= hi; k++) { was[k] = cur[k]; cur[k] = picture(k); d += cur[k] - was[k]; }
         if (d <= 0 || (rnd() & 0xffffff) / 16777216.0 < exp(-d / T)) {
             total += d;

@@ -136,6 +136,89 @@ class Tracks:
             self.of.append(dict(of))
 
 
+def settle(C, area, colour, n, still=15.0, step=30.0, sweeps=25, cap=400):
+    """Tracks once more, over the whole flight: which of the n registers each
+    polygon has in each picture.  Tracks decides picture by picture, so where
+    there are more colours than registers, polygons change their looks when
+    others come.  Here each polygon in turn takes the cheapest way through the
+    registers, until none wants another one: errors in colour (squares, CIELAB,
+    by area) and, still times as much, changes of the error; step: a change of
+    register."""
+    T = len(area)
+    rng = np.random.default_rng(1)
+    reg, free = {}, [-1] * n
+    for s in sorted(C.true, key=lambda s: C.span[s]):
+        a, b = C.span[s]
+        r = min((r for r in range(n) if free[r] < a), key=lambda r: free[r])
+        reg[s], free[r] = r, b
+    seen = collections.defaultdict(list)
+    for t in range(T):
+        for k in area[t]:
+            seen[k].append(t)
+    runs, way = [], []                  # polygon, first picture, colours, weights
+    W, S = np.zeros((T, n)), np.zeros((T, n, 3))
+    for k, ts in seen.items():
+        for u in np.split(ts, np.nonzero(np.diff(ts) != 1)[0] + 1):
+            L = lab(np.array([colour(k, t) for t in u])) * np.array([3 ** .5, 1, 1])
+            w = np.array([min(area[t][k] + 1, cap) for t in u], float)
+            r = np.array([reg[C.of[t][k]] for t in u])
+            runs.append((k, u, L, w))
+            way.append(r)
+            W[u, r] += w
+            S[u, r] += w[:, None] * L
+    for _ in range(sweeps):
+        changed = 0
+        for i in rng.permutation(len(runs)):
+            k, u, L, w = runs[i]
+            r = way[i]
+            W[u, r] -= w
+            S[u, r] -= w[:, None] * L
+            W[u] = np.where(W[u] < 1e-6, 0, W[u])
+            w1 = w[:, None]
+            # how wrong its colour is in each register, and what joining costs all
+            e = (S[u] + (w1 * L)[:, None]) / (W[u] + w1)[..., None] - L[:, None]
+            m = np.where(W[u][..., None] > 0, S[u] / np.maximum(W[u], 1e-9)[..., None], L[:, None])
+            c = w1 * W[u] / (w1 + W[u]) * ((L[:, None] - m) ** 2).sum(2)
+            sums, back = c[0].copy(), []
+            for j in range(1, len(u)):
+                a = min(w[j], w[j - 1])
+                q = sums[:, None] + ((e[j][None] - e[j - 1][:, None]) ** 2).sum(2) * a * still + step * a * (1 - np.eye(n))
+                b = q.argmin(0)
+                back.append(b)
+                sums = q[b, np.arange(n)] + c[j]
+            o = [int(sums.argmin())]
+            for b in reversed(back):
+                o.append(int(b[o[-1]]))
+            new = np.array(o[::-1])
+            changed += (new != r).any()
+            way[i] = new
+            W[u, new] += w
+            S[u, new] += w[:, None] * L
+        if not changed:
+            break
+    # a track: a register for as long as a polygon stays in it
+    of = [{} for _ in range(T)]
+    for (k, u, L, w), r in zip(runs, way):
+        for t, q in zip(u, r):
+            of[t][k] = int(q)
+    C.of, C.span, C.true = [{} for _ in range(T)], [], {}
+    for r in range(n):
+        last = set()
+        for t in range(T):
+            m = [k for k in area[t] if of[t][k] == r]
+            if m:
+                if not last & set(m):
+                    s = len(C.span)
+                    C.span.append([t, t])
+                    C.true[s] = []
+                C.span[s][1] = t
+                w = np.array([area[t][k] + 1 for k in m], float)
+                C.true[s].append((w[:, None] * np.array([colour(k, t) for k in m])).sum(0) / w.sum())
+                for k in m:
+                    C.of[t][k] = s
+            last = set(m)
+
+
 def lab(c):
     """colours (0..255) as the eye measures them (CIELAB)"""
     c = np.asarray(c, float) / 255
@@ -145,10 +228,10 @@ def lab(c):
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def steady(path, change=200.0, light=3.0, hue=1.0):
+def steady(path, change=100.0, light=2.0, hue=8.0, lift=1.5):
     """The 12 bit colours of a track: close to the true ones (brightness above
-    all, then the tint), with few changes, and rather in steps of brightness
-    than from one tint to another and back"""
+    all, then the tint), with few changes, no two steps at once (lift), and
+    rather in steps of brightness than from one tint to another (hue)"""
     c = set()
     for p in path:
         lo = [min(14, int(v // 17)) for v in p]
@@ -156,7 +239,7 @@ def steady(path, change=200.0, light=3.0, hue=1.0):
     c = sorted(c)
     K, L = lab(np.array(c) * 17.0), lab(path)
     e = ((K[None] - L[:, None]) ** 2 * np.array([light, 1, 1])).sum(2)
-    M = change * (1 - np.eye(len(c))) + hue * ((K[None] - K[:, None]) ** 2)[..., 1:].sum(2)
+    M = change * (1 - np.eye(len(c))) + ((K[None] - K[:, None]) ** 2 * np.array([lift, hue, hue])).sum(2)
     cost, back = e[0].copy(), []
     for t in range(1, len(L)):
         q = cost[:, None] + M
@@ -254,12 +337,12 @@ def codes(span, maps, planes, exe, every=2, rounds=1000000):
     """a number per track, so that the blitter has the least to do"""
     import subprocess
     used = set(s for m in maps for v in m.values() for s in v if s >= 0)
-    ids = [i for i in range(len(span)) if i in used]
+    ids = sorted(used, key=lambda s: span[s])       # (veccode wants them in time's order)
     num = {s: i for i, s in enumerate(ids)}
     pics = range(0, len(maps), every)
-    o = ['%d %d %d' % (len(ids), planes, len(pics))]
+    o = ['%d %d %d %d' % (len(ids), planes, len(pics), every)]
     for s in ids:
-        o.append('%d %d' % (-(-span[s][0] // every), span[s][1] // every))
+        o.append('%d %d' % tuple(span[s]))
     for t in pics:
         bx, pr = {}, collections.Counter()
         for ((x0, y0), (x1, y1)), (a, b) in maps[t].items():
@@ -784,7 +867,7 @@ def encode(F, pal, planes, time):
 
 
 # ------------------------------------------------------------- everything
-def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, **kw):
+def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, whole=None, **kw):
     """frames, maps: polygons and planar maps of the pictures shown, time:
     their fields -> ([(points, edges, new points, open planes)], [{code: colour}])"""
     import planarmap
@@ -806,6 +889,8 @@ def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, **kw):
         area.append(a)
         beside.append(b)
     C = Tracks(area, lambda k, t: shade[t][k], (1 << planes) - 1, beside, **kw)
+    if whole is not None:
+        settle(C, area, lambda k, t: shade[t][k], (1 << planes) - 1, **whole)
     E = [outlines(m, want[t], [C.of[t].get(k, -1) for k in ids[t]]) for t, m in enumerate(maps)]
     code = codes(C.span, E, planes, exe)
     pal = [{} for _ in frames]
@@ -813,7 +898,9 @@ def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, **kw):
         if s in code:
             for t, c in enumerate(steady(q), C.span[s][0]):
                 pal[t][code[s]] = c
-    T = track([({k: code[a] ^ code[b] for k, (a, b) in ed.items()}, m[2]) for ed, m in zip(E, maps)], time=time)
+    lines = [({k: code[a] ^ code[b] for k, (a, b) in ed.items()}, m[2]) for ed, m in zip(E, maps)]
+    assert all(v for ed, _ in lines for v in ed.values()), 'a line in no plane'     # (the player would hang)
+    T = track(lines, time=time)
     F = finish(T)
     if log:
         c = [cost(f, planes) for f in F]

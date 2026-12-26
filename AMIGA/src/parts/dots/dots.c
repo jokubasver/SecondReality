@@ -31,14 +31,15 @@ struct ball {
 };
 struct dots {
     s16 row[768];
-    u16 x[321][8];
-    s16 depth[DEPTHS][4];
+    u16 x[322][8];
+    s16 depth[DEPTHS + 1][4];
 };
 void dots_run(struct ball *b, const struct dots *t, u8 *buf, int rot, int n, int gravity, int gravd);
 void dots_path(s16 *path, int n, int y, int yadd, int gravity, int gravd);
 void dots_turn(u32 *to, int down, int s, int c, int first, int n, int step, const s16 *inv);
 
-static struct ball ball[DOTN];
+static struct ball ball[DOTN + 1];     /* the last one ends the drawing loop */
+static u32 lastturn[512];
 static struct dots tab;
 static s16 inv[DEPTHS];
 static u8 *buf[3];
@@ -81,6 +82,11 @@ static void make_tables(void)
             l[2] = 0xf0000000u >> a;
         }
     }
+    tab.x[321][1] = 2048;
+    for (i = 0; i < 512; i++)
+        lastturn[i] = DEPTHS * 8 << 16 | 321 * 16;       /* (its depth: all 0) */
+    ball[DOTN].turn = lastturn;
+    ball[DOTN].u.path = tab.row;
     for (i = 0; i < DEPTHS; i++) {
         int d = i * 32 + 16, bp = d * 8 / 9, v = (1 << 22) / bp, sh = 100 + (v >> 3);
         int cc = 15 - (((bp >> 8) - (43 + 20) / 2) * 3 / 4 + 8);

@@ -13,18 +13,20 @@
 | struct dots (all offsets are for buf + 32768):
 |   s16 row[768]        offset of row -512..255 (100 = the middle); those off
 |                       the screen: an extra row nobody sees
-|   x[321], 16 bytes    2 * word; 0: the ball's 4 dots are in one word:
+|   x[322], 16 bytes    2 * word; 0: the ball's 4 dots are in one word:
 |                       shadow, rows 1 and 3 (.XX.), row 2 (XXXX) as words;
-|                       or 1024: the same as longs.  x[320] = no ball: 0s
-|   depth[600], 8 bytes 2^22 / depth, offset of the shadow's row, 128 * code
+|                       or 1024: the same as longs.  x[320] = no ball: 0s;
+|                       x[321]: 2048, for the ball after the last one, which
+|                       ends the loop
+|   depth[601], 8 bytes 2^22 / depth, offset of the shadow's row, 128 * code;
+|                       the last one: 0s
 
 ROW = 168
 PLN = 42
 FLOOR = 8105
 ROW0 = 512 * 2				| in struct dots
 X = 768 * 2
-DEPTH = X + 321 * 16
-COUNT = 512
+DEPTH = X + 322 * 16
 
 	.text
 	.globl	dots_run
@@ -40,12 +42,11 @@ dots_run:
 	lea	DEPTH(a0),a5
 	lea	ROW0(a0),a0
 	add.l	#32768,a6
-	lea	COUNT*10(a1),a2
-	move.l	a2,-(sp)
 	add.w	d6,d6
+	move.w	#0x7fc,d2
 	subq.w	#1,d0
-	move.w	d0,-(sp)		| 0(sp): n - 1, 2(sp): end,
-	bmi	.Lloopt			| 80(sp): gravd (word)
+	move.w	d0,-(sp)		| 0(sp): n - 1, 76(sp): gravd (word)
+	bmi	.Lloopt
 	asr.w	#1,d6
 	subq.w	#1,d0
 	beq	.Lloop2
@@ -54,16 +55,28 @@ dots_run:
 	subq.w	#1,d0
 	beq	.Lloop4
 	bra	.Lloop0
-GRAVD = 80
+GRAVD = 76
 
 	.macro	OR s, code
 	.if	\code
-	or.\s	d4,ROW(a2)
-	.irp	p,1,2,3
-	.if	(\code>>(\p-1))&1
-	or.\s	d4,PLN*\p(a2)
-	or.\s	d5,ROW+PLN*\p(a2)
-	or.\s	d4,2*ROW+PLN*\p(a2)
+	| the first plane it has is at (a2)
+	.if	\code&1
+	.set	at,PLN
+	.elseif	\code&2
+	.set	at,PLN*2
+	.else
+	.set	at,PLN*3
+	.endif
+	lea	at(a6,d3.w),a2
+	or.\s	d4,(a2)
+	or.\s	d5,ROW(a2)
+	or.\s	d4,2*ROW(a2)
+	or.\s	d4,ROW-at(a2)
+	.irp	p,2,3
+	.if	((\code>>(\p-1))&1)&&(at-PLN*\p)
+	or.\s	d4,PLN*\p-at(a2)
+	or.\s	d5,ROW+PLN*\p-at(a2)
+	or.\s	d4,2*ROW+PLN*\p-at(a2)
 	.endif
 	.endr
 	.endif
@@ -74,12 +87,14 @@ GRAVD = 80
 	move.l	(a1)+,a3
 	move.w	(a1)+,d0
 	add.w	d7,d0
-	and.w	#0x7fc,d0
-	move.l	0(a3,d0.w),d1		| depth record, column record
 	.ifc	\n,t
+	and.w	d2,d0
+	move.l	0(a3,d0.w),d1		| depth record, column record
 	move.l	(a1)+,a2
 	move.w	0(a2,d6.w),d3
 	.else
+	and.w	#0x7fc,d0
+	move.l	0(a3,d0.w),d1
 	move.w	(a1)+,d2
 	move.w	(a1)+,d3
 	.if	\n
@@ -118,11 +133,8 @@ GRAVD = 80
 	or.w	d4,0(a6,d0.w)
 	move.w	(a2)+,d4
 	move.w	(a2),d5
-	lea	0(a6,d3.w),a2
 	OR	w,\c
-	cmp.l	2(sp),a1
-	bne	.Lloop\n
-	bra	.Lend
+	bra	.Lloop\n
 	.endr
 	.irp	c,0,1,2,3,4,5,6,7
 	.org	.Lcode\n+1024+128*\c
@@ -130,12 +142,11 @@ GRAVD = 80
 	or.l	d4,0(a6,d0.w)
 	move.l	(a2)+,d4
 	move.l	(a2),d5
-	lea	0(a6,d3.w),a2
 	OR	l,\c
-	cmp.l	2(sp),a1
-	bne	.Lloop\n
-	bra	.Lend
+	bra	.Lloop\n
 	.endr
+	.org	.Lcode\n+2048		| the ball after the last one
+	bra	.Lend
 
 	.ifnc	\n,t
 .Lbounce\n:
@@ -161,7 +172,7 @@ GRAVD = 80
 	BALLS	4
 	BALLS	0
 
-.Lend:	addq.l	#6,sp
+.Lend:	addq.l	#2,sp
 	movem.l	(sp)+,d2-d7/a2-a6
 	rts
 

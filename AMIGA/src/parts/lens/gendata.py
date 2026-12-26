@@ -184,14 +184,14 @@ H.define('PATH1N', a // 2)
 H.define('PATH2N', p2n // 4)
 # rows of the texture seen from close (texels closer than 1.55 per cell; see
 # zoom_view), without wrapping around
-ZROWS = 40
+
 rows_seen = []
 for i in range(p2n // 4):
     x, y, xa, ya = p2[i * 4:i * 4 + 4]
     if math.hypot(xa, ya) < 1.55 * 512:
-        for r in (0, ZROWS):
+        for r in (0, 100):              # (rows of the original)
             for c in (0, 162):
-                rows_seen.append(y + ((r * 2.5 + 1.75) * 307 / 256 * ya - c * xa) / 1024)
+                rows_seen.append(y + ((r + 1.75) * 307 / 256 * ya - c * xa) / 1024)
 H.define('ZTOPROW', math.floor(min(rows_seen)) - 2)
 H.define('ZTEXROWS', math.ceil(max(rows_seen)) + 3 - math.floor(min(rows_seen)) + 2)
 H.write(out)

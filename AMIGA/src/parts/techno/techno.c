@@ -472,13 +472,16 @@ static void bars_prepare(void)
     barcop[1].list = k_alloc_raw((64 + 5 * H) * 4);
 }
 
-/* left: columns to leave black on the left */
-static void bars_copper(int left)
+/* slide: how far the picture is to the right, black before it: the lines are
+ * fetched later by as many words and delayed by the rest */
+static void bars_copper(int slide)
 {
     int i, f = fnum, more = RING - 1;
     u16 *w, *r[4];
     cur ^= 1;
-    *((u16 *)barcop[cur].list + 1) = 0x2c81 + left;
+    w = (u16 *)barcop[cur].list;
+    w[5] = 0x0038 + (slide >> 4) * 8;           /* DDFSTRT */
+    w[13] = (slide & 15) * 0x11;                /* BPLCON1 */
     for (w = barcop[cur].col, i = 0; i < 16; i++, w += 2)
         *w = barpal[curpal][i];
     for (w = barcop[cur].hi, i = 0; i < 4; i++, w += 2) {
@@ -503,7 +506,7 @@ static void bars_copper(int left)
 }
 
 /* where the bars are; in between two VGA frames in fifths */
-struct place { int rot, width, x, y; };
+struct place { int rot, width, x, y, slide; };
 
 static int sin5(int a)                      /* of fifths */
 {
@@ -614,9 +617,10 @@ static void bars_place(struct place *w)
     w->width = mv.mode == 1 ? mv.vm * 64 : mv.vm;
     w->x = 160;
     w->y = 100;
+    w->slide = 320 - mv.xpos;
     if (mv.mode == 3) {
         int r = mv.rot2 < 32 ? mv.rot2 : 32;
-        w->x += sin255(mv.rot2) * r / 128 + 320 - mv.xpos;
+        w->x += sin255(mv.rot2) * r / 128;
         w->y += sin255(mv.rot2 + 256) * r / 128;
     }
 }
@@ -626,9 +630,9 @@ static void bars_step(void)
 {
     mv.left--;
     if (mv.mode == 3) {
-        /* out to the right, 52 of these steps: timed by the music, which ends
-         * it (the original's is still on its way then) */
-        if (k_mus_frame >= 2520 - 40 && mv.xpos) {
+        /* out to the right, 52 of these steps: the original gets through 42
+         * before the music ends it */
+        if (k_mus_frame >= 2520 - 31 && mv.xpos) {
             mv.xpos -= mv.xposa / 4;
             if (mv.xpos < 0) mv.xpos = 0;
             else mv.xposa++;
@@ -682,9 +686,7 @@ static void bars(int mode, int count)
         if (++fnum == RING) fnum = 0;
         stamp[fnum] = k_frames;
         draw_bars(&w);
-        /* leaving to the right: the left ends of the bars come into view */
-        n = w.x / 5 - 330;
-        bars_copper(n < 0 ? 0 : n > 126 ? 126 : n);
+        bars_copper((a.slide * 5 + (b.slide - a.slide) * f) / 5);
         k_waitvbl();
     }
 }

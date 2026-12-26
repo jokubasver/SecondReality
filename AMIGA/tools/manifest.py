@@ -2,14 +2,17 @@
 
 # Where the part on the screen leaves the CPU time for it, the music gets more
 # than Paula's 4 voices: first-last order:voices to add:percent of the CPU
-MIX0 = ('0-3:4:60,4-10:2:15:cheap,'         # ALKU: texts, landscape
-        '11-12:1:12:cheap,13-17:2:35/'      # U2A, PAM; BEGLOGO
+MIX0 = ('0-3:4:60,4-5:2:15:cheap,'          # ALKU: texts, landscape
+        '6-6:1:11:cheap,7-7:1:8:cheap,8-8:1:11:cheap,' # U2A (the most to draw here)
+        '9-10:1:10:cheap,11-12:1:12:cheap,' # U2A, PAM
+        '13-17:2:35/'                       # BEGLOGO
         '18-24:2:15:cheap,'                 # U2E
         '25-43:4:65,44-255:4:60')           # ENDLOGO and CRED, ENDSCRL
 MIX1 = ('4-14:1:12:cheap,'                  # GLENZ
         '20-38:2:40,39-41:2:35,42-44:2:40,' # TECHNO, PANIC, MNTSCRL
         '45-60:1:12:cheap,'                 # LENS
-        '62-67:2:17:cheap,68-85:1:12:cheap,' # PLZ (the dense patterns first), DOTS
+        '62-67:1:12:cheap,68-76:1:9:cheap,' # PLZ: plasma (the dense patterns), cube
+        '77-85:1:8:cheap,'                  # DOTS
         '86-90:2:20:cheap,91-95:1:12:cheap,' # WATER, COMAN
         '96-255:2:40')                      # JPLOGO
 
