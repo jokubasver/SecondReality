@@ -6,8 +6,9 @@
  * a few ORs.  A ball stays at the same distance from the middle while the
  * scene turns, so its column and depth come from a table by distance and
  * angle, without a multiplication (see draw.S); its height comes from a
- * table of paths until the gravity changes.  The floor gradient is COLOR00
- * changed by the copper.  Triple buffered: the blitter clears the
+ * table of paths until the gravity changes.  The floor gradient is colours 0
+ * and 16 changed by the copper: two neighbouring greys, mixed by a grain that
+ * is always in a fifth bitplane below.  Triple buffered: the blitter clears the
  * last shown screen while the CPU draws the next.  The physics runs at the
  * original 70 Hz.
  */
@@ -43,8 +44,12 @@ static s16 inv[DEPTHS];
 static u8 *buf[3];
 static u32 *cop[3];
 static u16 *colp[3], *floorp[3];
+static u8 *grainp;                      /* the fifth plane, a line every ROW bytes */
 /* 0..15 colours (6 bit), 16..115 floor lines (6 bit * 4) */
 #define NC 16
+/* where the copper waits to change colour 0 at the picture's sides */
+#define HLEFT 0x3c
+#define HRIGHT 0xde
 #define NPAL (NC + 100)
 static u8 pal[NPAL * 3];
 #define SC(a) ((a) < NC * 3 ? 1 : 4)
@@ -91,29 +96,30 @@ static void make_tables(void)
 static void setpal(const u8 *p)
 {
     int i, b, k;
-    /* the floor has only a few of the Amiga's greys: spread the rounding
-     * error over the lines, a third of a step apart for red/green/blue */
-    int e[3] = {0, 5, 10};
-    for (i = 0; i < NPAL; i++, p += 3) {
+    u8 *g = grainp;
+    for (i = 0; i < NC; i++) {
         u16 v = 0;
-        for (k = 0; k < 3; k++) {
-            int t;
-            if (i < NC)
-                t = p[k] >> 2;
-            else {
-                t = p[k] ? p[k] + e[k] : 0;
-                e[k] = t & 15;
-                t >>= 4;
-                if (t > 15) t = 15;
-            }
-            v = (v << 4) | t;
-        }
+        for (k = 0; k < 3; k++)
+            v = v << 4 | *p++ >> 2;
         for (b = 0; b < 3; b++) {
-            if (i < NC)
-                colp[b][i * 2 + 1] = v;
-            else
-                floorp[b][(i - NC) * 4 + 3] = v;
+            u16 *c = colp[b] + i * 2 + 1;
+            c[0] = v;
+            if (i) c[NC * 2 - 2] = v;           /* on the grain */
         }
+    }
+    /* the floor: a grey and how much there is of the next one, in 16ths */
+    for (i = 0; i < 100; i++, p += 3, g += ROW) {
+        int t = *p - (*p >> 4);
+        u16 v = (t >> 4) * 0x111, w = v < 0xfff ? v + 0x111 : v;
+        u32 m = grain[(i & 31) * 16 + (t & 15)], *q = (u32 *)g;
+        for (b = 0; b < 3; b++) {
+            u16 *c = floorp[b] + i * 12;
+            c[3] = w;
+            c[7] = v;
+        }
+        if (*q != m)
+            for (k = 0; k < 10; k++)
+                *q++ = m;
     }
 }
 
@@ -141,10 +147,11 @@ void part_main(void)
         pal[(NC + a) * 3] = pal[(NC + a) * 3 + 1] = pal[(NC + a) * 3 + 2] = cc;
     }
     pal[3] = pal[4] = pal[5] = pal[(NC + 23) * 3] / 4;     /* shadow: colour 87 */
+    grainp = k_alloc(100 * ROW);
     /* screens */
     for (i = 0; i < 3; i++) {
         buf[i] = k_alloc(BUFSZ);
-        cop[i] = k_alloc((64 + 100 * 2) * 4);
+        cop[i] = k_alloc((82 + 100 * 6) * 4);
         c = cop[i];
         *c++ = CMOVE(R_DIWSTRT, 0x2c81);
         *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
@@ -158,18 +165,26 @@ void part_main(void)
         colp[i] = (u16 *)c;
         for (j = 0; j < NC; j++)
             *c++ = CMOVE(R_COLOR00 + j * 2, 0);
-        for (j = 0; j < 4; j++) {
-            u32 p = (u32)buf[i] + j * 42;
+        for (j = 1; j < NC; j++)
+            *c++ = CMOVE(R_COLOR16 + j * 2, 0);
+        for (j = 0; j < 5; j++) {
+            u32 p = j < 4 ? (u32)buf[i] + j * 42 : (u32)grainp;
             *c++ = CMOVE(R_BPL1PTH + j * 4, p >> 16);
             *c++ = CMOVE(R_BPL1PTH + j * 4 + 2, p & 0xffff);
         }
         *c++ = CWAIT(LINE0, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x4200);
+        *c++ = CWAIT(LINE0 + 99, 0xdf);
+        *c++ = CMOVE(R_BPLCON0, 0x5200);
         floorp[i] = (u16 *)c;
         for (j = 0; j < 100; j++) {
             int l = LINE0 + 100 + j;
-            /* line 256: the PAL wrap wait stands in for its WAIT */
-            *c++ = l == 256 ? CWAIT_PAL : CWAIT(l & 0xff, 0x07);
+            /* line 256: it has just waited for the end of line 255 */
+            *c++ = l == 256 ? CMOVE(0x1fe, 0) : CWAIT(l & 0xff, 0x07);
+            *c++ = CMOVE(R_COLOR16, 0);
+            *c++ = CWAIT(l & 0xff, HLEFT);      /* the border is black */
+            *c++ = CMOVE(R_COLOR00, 0);
+            *c++ = CWAIT(l & 0xff, HRIGHT);
             *c++ = CMOVE(R_COLOR00, 0);
         }
         /* (already past line 256: no PAL wrap wait here) */

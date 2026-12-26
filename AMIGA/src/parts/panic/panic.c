@@ -21,25 +21,29 @@ void part_main(void)
     const u8 *pic = (const u8 *)*(u32 *)k_msg[1];
     int bpr = *(u16 *)(k_msg[1] + 4);
     u8 pal[96];
-    int a, x, i, y;
-    u32 t;
+    int a, x, i, y, n, done = 0;
+    u32 t, *lists[2];
     k_hold_old();
     memcpy(pal, k_msg[2], 64);
     memcpy(pal + 64, k_msg[3], 32);
-    cop = k_alloc(4 * (64 + 6 * 260));
     line = k_alloc(48);
+    lists[0] = k_alloc(4 * (64 + 4 * 50) * 2);
+    lists[1] = lists[0] + 64 + 4 * 50;
 
-    /* collapse: 2a lines centred on row 100, fading towards white */
-    for (a = 32; a > 2 && !k_exit(); a = a * 5 / 6) {
-        u32 *c = cop;
-        int f = 63 - a, top = 100 - a, h = 2 * a;
+    /* collapse, a step per VGA frame: 50 lines and white around the picture
+     * for a moment, then a lines on black, fading towards white */
+    t = k_frames;
+    for (n = 0, a = 50; a > 2 && !k_exit();) {
+        u32 *c = cop = lists[n++ & 1];
+        int f = a == 50 ? 3 : 63 - a, top = 100 - a / 2, h = a;
+        u16 around = a == 50 ? 0xfff : 0;
         *c++ = CMOVE(R_DIWSTRT, 0x2c81);
         *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
         *c++ = CMOVE(R_DDFSTRT, 0x0038);
         *c++ = CMOVE(R_DDFSTOP, 0x00d0);
         *c++ = CMOVE(R_BPLCON1, 0);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
-        *c++ = CMOVE(R_COLOR00, 0xfff);
+        *c++ = CMOVE(R_COLOR00, around);
         for (i = 1; i < 32; i++)
             *c++ = CMOVE(R_COLOR00 + i * 2, col6((f * 63 + pal[i * 3] * (64 - f)) >> 6,
                                                  (f * 63 + pal[i * 3 + 1] * (64 - f)) >> 6,
@@ -53,22 +57,25 @@ void part_main(void)
         for (y = 0; y < h; y++) {
             int r0 = y * H / h, r1 = (y + 1) * H / h;
             int mod = (r1 - r0) * bpr - 40;
-            int ln = LINE0 + top + y;
-            if (ln == 256) *c++ = CWAIT_PAL;
-            *c++ = CWAIT(ln & 0xff, 0x07);
+            *c++ = CWAIT(LINE0 + top + y, 0x07);        /* (all above line 256) */
             if (y == 0) *c++ = CMOVE(R_BPLCON0, 0x5200);
             *c++ = CMOVE(R_BPL1MOD, mod);
             *c++ = CMOVE(R_BPL2MOD, mod);
         }
-        *c++ = CWAIT((LINE0 + top + h) & 0xff, 0x07);
+        *c++ = CWAIT(LINE0 + top + h, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
-        *c++ = CMOVE(R_COLOR00, 0x000);
         *c++ = CEND;
         k_set_copper(cop);
         k_waitvbl();
-        k_waitvbl();
+        /* 32, 26, 21 ... 3 */
+        for (i = a == 50 ? 0 : (k_frames - t) * 7 / 5 - done; i > 0 && a > 2; i--, done++)
+            a = a * 5 / 6;
+        if (a == 50) {
+            a = 32;
+            t = k_frames;
+        }
     }
-    k_release_old();
+    cop = lists[n & 1];
 
     /* white line shrinking to the centre */
     {
@@ -91,6 +98,7 @@ void part_main(void)
     }
     memset(line, 0xff, 40);
     k_set_copper(cop);
+    k_release_old();
     t = k_frames;
     for (x = 20; x <= 160 && !k_exit(); x += 3) {
         for (i = 0; i < 320; i++)

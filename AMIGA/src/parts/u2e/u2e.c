@@ -8,11 +8,13 @@
 #include "u2e_anim.h"
 
 #define H 150
+#define PLANES 5
+#define COLOURS (1 << PLANES)
 #define LINE0 0x48
 #define TOP (LINE0 + 25)
 
 static u16 *colp[3];
-static u16 last_pal[16];
+static u16 last_pal[COLOURS];
 
 static void build_copper(int b)
 {
@@ -22,20 +24,20 @@ static void build_copper(int b)
     *c++ = CMOVE(R_DIWSTOP, 0x2cc1);
     *c++ = CMOVE(R_DDFSTRT, 0x0038);
     *c++ = CMOVE(R_DDFSTOP, 0x00d0);
-    *c++ = CMOVE(R_BPL1MOD, 120);
-    *c++ = CMOVE(R_BPL2MOD, 120);
+    *c++ = CMOVE(R_BPL1MOD, 40 * PLANES - 40);
+    *c++ = CMOVE(R_BPL2MOD, 40 * PLANES - 40);
     *c++ = CMOVE(R_BPLCON1, 0);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < PLANES; i++) {
         u32 a = (u32)va_buf[b] + i * 40;
         *c++ = CMOVE(R_BPL1PTH + i * 4, a >> 16);
         *c++ = CMOVE(R_BPL1PTH + i * 4 + 2, a & 0xffff);
     }
     colp[b] = (u16 *)c;
-    for (i = 0; i < 16; i++)
+    for (i = 0; i < COLOURS; i++)
         *c++ = CMOVE(R_COLOR00 + i * 2, 0xfff);
     *c++ = CWAIT(TOP, 0x07);
-    *c++ = CMOVE(R_BPLCON0, 0x4200);
+    *c++ = CMOVE(R_BPLCON0, PLANES << 12 | 0x200);
     *c++ = CWAIT(TOP + H, 0x07);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     *c++ = CEND;
@@ -45,7 +47,7 @@ static void colours(int b, const u16 *pal)
 {
     u16 *c = colp[b] + 1;
     int i;
-    for (i = 0; i < 16; i++, c += 2)
+    for (i = 0; i < COLOURS; i++, c += 2)
         *c = last_pal[i] = pal[i];
 }
 
@@ -53,7 +55,7 @@ static void colours(int b, const u16 *pal)
 static void to_white(int white)
 {
     int i, b;
-    for (i = 0; i < 16; i++) {
+    for (i = 0; i < COLOURS; i++) {
         u16 c = last_pal[i];
         int r = (c >> 8) & 15, g = (c >> 4) & 15, bl = c & 15;
         r += ((15 - r) * white) >> 6;
@@ -67,13 +69,13 @@ static void to_white(int white)
 void part_main(void)
 {
     static const struct va_anim anim = {
-        u2e_pal, u2e_pts, u2e_edges, u2e_moves, U2E_KEYS, U2E_DURATIONS, 4, H
+        u2e_head, u2e_bits, u2e_tab, U2E_KEYS, PLANES, H
     };
     u32 *lb, *c, t0;
     int i;
     for (i = 0; i < 3; i++) {
-        va_buf[i] = k_alloc(40 * 4 * H);
-        va_cop[i] = k_alloc(48 * 4);
+        va_buf[i] = k_alloc(40 * PLANES * H);
+        va_cop[i] = k_alloc((8 + 2 * PLANES + COLOURS + 5) * 4);
         build_copper(i);
     }
     va_colours = colours;

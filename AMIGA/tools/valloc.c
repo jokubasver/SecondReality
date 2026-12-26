@@ -20,11 +20,13 @@
  * off[t][v]:  cost of not playing a note that starts at t
  * cut[t][v]:  cost of silencing voice v at t in mid-note
  * late[t][v]: cost of starting voice v at t in mid-note
+ * hole[t][v]: cost of leaving out (or playing) a note when the one just
+ *              before it in the voice was played (or not)
  * trig[t][v]: 1 = a new note starts, 2 = voice silent
  * cap[t], xc[t]: how many voices more than 2 per side can be added by the
  *              CPU (both sides together), and what each of them costs
  * out[t][v]: 0 off, 1 left, 2 right */
-int pick_voices(int nt, int nb, const float *E, const float *miss, const float *cut, const float *late,
+int pick_voices(int nt, int nb, const float *E, const float *miss, const float *cut, const float *late, const float *hole,
            const unsigned char *trig, const unsigned char *cap, const float *xc, float near, float far, float cross, unsigned char *out)
 {
     static int pw[NV + 1], val[NG], dig[NG][NV], nl[NG], nr[NG];
@@ -50,12 +52,12 @@ int pick_voices(int nt, int nb, const float *E, const float *miss, const float *
         /* change the voices one after the other (the costs add up) */
         for (v = 0; v < NV; v++) {
             int s = pw[v], tr = trig[t * NV + v];
-            float c = cut[t * NV + v], la = late[t * NV + v], ms = miss[t * NV + v];
+            float c = cut[t * NV + v], la = late[t * NV + v], ms = miss[t * NV + v], ho = hole[t * NV + v];
             float m[3][3];
             int x, y;
             for (x = 0; x < 3; x++) for (y = 0; y < 3; y++) {
                 if (tr == 2) m[x][y] = y ? 1e12f : 0;           /* silent: off */
-                else if (tr == 1) m[x][y] = y ? 0 : ms;
+                else if (tr == 1) m[x][y] = (y ? 0 : ms) + (!x != !y ? ho : 0);
                 else m[x][y] = x == y ? 0 : !y ? c : !x ? la : c + la;
                 if (y && y - 1 != (v & 1)) m[x][y] += tr ? cross : 0;
             }

@@ -241,6 +241,7 @@ void part_main(void)
     /* first palette: from white (the 6 bit wrap of the original) */
     cop_drop = 128;
     curpal = 1;
+    newpal = 1;                         /* (no colours yet: the first picture is white) */
     t0 = k_frames;
     for (;;) {
         u32 now, f = k_frames;

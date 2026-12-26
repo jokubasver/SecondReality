@@ -30,6 +30,7 @@ idx = quant.dither(rgb, q, 0.7, near=3).tolist()
 # faint lines a shade darker
 Q = np.array(q, float)
 zidx = quant.dither(rgb, q, 0.35, near=2)
+lines = np.zeros((200, 320))
 lum = (rgb * quant.W).sum(2)
 skin = sorted((i for i in range(16) if q[i][0] > q[i][1] > q[i][2] and q[i][0] - q[i][2] < 110),
               key=lambda i: -sum(q[i]))
@@ -42,6 +43,7 @@ for y in range(46, 92):
             m = box[l >= np.median(l)].mean(0)
             n = min(range(len(skin)), key=lambda i: (((np.array(q[skin[i]]) - m) * quant.W) ** 2).sum())
             zidx[y, x] = skin[min(n + 1, len(skin) - 1)]
+            lines[y, x] = 1
 zidx = zidx.tolist()
 # the darkest colour goes to index 0 (it is also the border colour)
 d = min(range(16), key=lambda i: sum(q[i]))
@@ -50,6 +52,7 @@ perm[0], perm[d] = d, 0
 q = [q[perm[i]] for i in range(16)]
 idx = [[perm[v] for v in r] for r in idx]
 zidx = [[perm[v] for v in r] for r in zidx]
+skin = [perm[v] for v in skin]
 H = gfxconv.Header('lens_data.h')
 H.define('PAD', PAD)
 H.array('pic', b''.join(gfxconv.planes(idx, 4, width=320)), chip=True)
@@ -62,6 +65,7 @@ ex0 = seg('EX0')
 # it from the chunky picture), and for looking at it from further away its
 # averages of 2 x 2, 4 x 4 ... 16 x 16 pixels
 ZLEV = 5
+PENTA = {1: 0.3, 2: 0.25}       # from how much of a pixel
 trow = [min(max(y * 10 // 11 - 18, 0), 200) for y in range(256)]
 trow = [0 if a > 199 else a for a in trow]
 trgb = rgb[trow][:, 32:288]
@@ -69,7 +73,13 @@ mips = []
 for l in range(1, ZLEV):
     n = 256 >> l
     a = trgb.reshape(n, 1 << l, n, 1 << l, 3).mean((1, 3))
-    m = quant.dither(a, q, 0.35, near=2).reshape(-1).tolist()
+    m = quant.dither(a, q, 0.35, near=2)
+    # the average loses the pentagram: a shade darker where its lines are
+    c = lines[trow][:, 32:288].reshape(n, 1 << l, n, 1 << l).mean((1, 3))
+    for y, x in zip(*np.nonzero(c >= PENTA.get(l, 9))):
+        k = min(range(len(skin)), key=lambda i: (((np.array(q[skin[i]]) - a[y, x]) * quant.W) ** 2).sum())
+        m[y, x] = skin[min(k + 1, len(skin) - 1)]
+    m = m.reshape(-1).tolist()
     mips += [m[i] << 4 | m[i + 1] for i in range(0, n * n, 2)]
 H.array('zmips', mips)
 

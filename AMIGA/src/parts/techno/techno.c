@@ -626,7 +626,9 @@ static void bars_step(void)
 {
     mv.left--;
     if (mv.mode == 3) {
-        if (mv.left < 333 && mv.xpos) {
+        /* out to the right, 52 of these steps: timed by the music, which ends
+         * it (the original's is still on its way then) */
+        if (k_mus_frame >= 2520 - 40 && mv.xpos) {
             mv.xpos -= mv.xposa / 4;
             if (mv.xpos < 0) mv.xpos = 0;
             else mv.xposa++;
@@ -693,7 +695,7 @@ static void troll_part(void)
     const u8 *troll = k_load(F_TROLL), *troll_pal = troll + 5 * 8000;
     /* 672 pixel wide buffer: left part black, picture at x 336 */
     u8 *pic = k_alloc(84 * H * 5);
-    u32 *c0 = k_alloc(80 * 4);
+    u32 *c0 = k_alloc(80 * 4), *c1 = k_alloc(80 * 4);      /* two lists in turn */
     u16 cols[32], fade[32];
     int p, y, xpos = 0, xposa = 0, count, ripple = 0, ripplep = 8, c = 0, i;
     for (p = 0; p < 5; p++)
@@ -719,6 +721,7 @@ static void troll_part(void)
         *cc++ = CWAIT_PAL; *cc++ = CWAIT((LINE0 + H) & 0xff, 0x07);                \
         *cc++ = CMOVE(R_BPLCON0, 0x0200); *cc++ = CEND;                            \
         k_set_copper(c0);                                                          \
+        cc = c0; c0 = c1; c1 = cc;                                                 \
     } while (0)
 
     SHOW(0, cols);

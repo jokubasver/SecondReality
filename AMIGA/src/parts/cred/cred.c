@@ -15,15 +15,18 @@
 #define PICX 336                /* the picture's place in it */
 #define PICPL (PICB * 100)
 #define TEXTY 114
-#define TEXTH 86
 #define LINEH 21
+#define TEXTH (2 + 5 * LINEH)   /* (to line 221: PAL has room below the original's 200) */
+#define BOTTOM (TEXTY + TEXTH)
 
 static u8 *pbuf, *tbuf;
 static u32 *cop[2];
 static u16 *colp[2];
 static u16 *picp[2], *textp[2];  /* what changes in the copper lists */
 
-/* as the released demo shows them (the sources differ on a few screens) */
+/* as the released demo shows them (the sources differ on a few screens); all
+ * of them get this port's line as well */
+static const char port[] = "AMIGA PORT - CLAUDE";
 static const char *const texts[NPICS] = {
     "GRAPHICS - MARVEL\0MUSIC - SKAVEN\0CODE - WILDFIRE\0",
     "GRAPHICS - MARVEL\0MUSIC - SKAVEN\0CODE - PSI\0OBJECTS - WILDFIRE\0",
@@ -102,7 +105,7 @@ static void show(int b, int x, int dy)
         c[3] = 0x0200;
         c[4] = (i & 0xff) << 8 | 0x07;
         c[5] = 0xfffe;
-        c[7] = i < LINE0 + 200 ? 0x4200 : 0x0200;
+        c[7] = i < LINE0 + BOTTOM ? 0x4200 : 0x0200;
     }
     k_set_copper(cop[b]);
     k_waitvbl();
@@ -139,6 +142,9 @@ static void set_pal(int pic)
         }
     }
 }
+
+/* the way of the text for y = 0..200 * 128 (all of it) */
+#define RISE(y) ((y) / 256 + (y) / 2800)
 
 void part_main(void)
 {
@@ -184,7 +190,7 @@ void part_main(void)
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CWAIT_PAL;
         *c++ = CMOVE(R_BPLCON0, 0x0200);
-        *c++ = CWAIT((LINE0 + 200) & 0xff, 0x07);
+        *c++ = CWAIT((LINE0 + BOTTOM) & 0xff, 0x07);
         *c++ = CMOVE(R_BPLCON0, 0x0200);
         *c++ = CEND;
     }
@@ -199,6 +205,7 @@ void part_main(void)
             line++;
             if (!*t || line >= 4) break;
         }
+        print_line(line * LINEH, port);
         set_pic(pic);
         set_pal(pic);
         /* slide in: y *= 12/13 per VGA frame */
@@ -211,7 +218,7 @@ void part_main(void)
                 y = (s32)y * 12 / 13;
                 ph++;
             }
-            show(b, 80 + y / 80, y / 256);
+            show(b, 80 + y / 80, RISE(y));
             b ^= 1;
         }
         show(b, 80, 0);
@@ -233,7 +240,7 @@ void part_main(void)
                 ph++;
             }
             if (y > 200 * 128) y = 200 * 128;
-            show(b, 80 - y / 80, y / 256);
+            show(b, 80 - y / 80, RISE(y));
             b ^= 1;
         }
     }

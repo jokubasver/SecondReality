@@ -73,4 +73,33 @@ H.define('YTOP', '(%d)' % YTOP)
 H.define('YSTEP', YSTEP)
 H.define('PATHS', PATHS)
 H.array('drop_path', ys, 'u8')
+# the floor's grain: 32 x 32, for 0..15 dots in 16 the bits of each line.
+# (void and cluster: every next dot goes where the others are furthest away)
+import numpy as np
+fx = np.minimum(np.arange(32), 32 - np.arange(32))
+blur = np.fft.fft2(np.exp(-(fx[:, None] ** 2 + fx ** 2) / (2 * 1.7 ** 2)))
+def field(m):
+    return np.fft.ifft2(np.fft.fft2(m) * blur).real
+rng = np.random.default_rng(3)
+on = np.zeros((32, 32))
+on.flat[rng.permutation(1024)[:128]] = 1
+while 1:                        # spread them evenly
+    f = field(on)
+    a = np.argmax(np.where(on > 0, f, -9))
+    on.flat[a] = 0
+    b = np.argmin(np.where(on > 0, 9, field(on)))
+    on.flat[b] = 1
+    if a == b: break
+rank = np.zeros((32, 32), int)
+m = on.copy()
+for k in range(127, -1, -1):
+    a = np.argmax(np.where(m > 0, field(m), -9))
+    m.flat[a] = 0
+    rank.flat[a] = k
+m = on.copy()
+for k in range(128, 1024):
+    a = np.argmin(np.where(m > 0, 9e9, field(m)))
+    m.flat[a] = 1
+    rank.flat[a] = k
+H.array('grain', [sum(1 << 31 - x for x in range(32) if rank[y, x] < n * 64) for y in range(32) for n in range(16)], 'u32')
 H.write(out)

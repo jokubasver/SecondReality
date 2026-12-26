@@ -11,91 +11,262 @@ DMACONR	=	0x002
 
 	.text
 
-| Points: struct va_pt { u32 pos, speed; }, x in the upper word (1/128 pixel),
-| y in the lower one (1/256 pixel), both plus half a pixel; one addition
-| moves both.
+| Points: struct va_pt { s16 x, y; long way; } (way: x << 16 + y).
 
-| void va_points(struct va_pt *p, int n, int adv)
-|   moves n > 0 points (and up to 3 more) on by adv (1 or 2) fields
-	.globl	va_points
-va_points:
-	move.l	4(sp),a0
-	move.l	8(sp),d1
-	addq.w	#3,d1
-	lsr.w	#2,d1
-	subq.w	#1,d1
-	cmp.w	#1,14(sp)
-	bne.s	2f
-1:	.rept	4
-	move.l	(a0)+,d0
-	add.l	(a0)+,d0
-	move.l	d0,-8(a0)
-	.endr
-	dbra	d1,1b
-	rts
-2:	.rept	4
-	move.l	(a0)+,d0
-	move.l	(a0)+,a1
-	add.l	a1,d0
-	add.l	a1,d0
-	move.l	d0,-8(a0)
-	.endr
-	dbra	d1,2b
-	rts
+	.macro	REFILL t		| left (d6) is below 0: 16 bits more
+	neg.w	d6
+	moveq	#0,\t
+	move.w	(a0)+,\t
+	lsl.l	d6,\t
+	or.l	\t,d7
+	neg.w	d6
+	add.w	#16,d6
+	.endm
+	.macro	DROP t			| d1 bits are done with
+	lsl.l	d1,d7
+	sub.w	d1,d6
+	bpl.s	99f
+	REFILL	\t
+99:
+	.endm
+	.macro	PEEK			| d0 = the next 8 bits * 2
+	move.l	d7,d0
+	rol.l	#8,d0
+	and.w	d4,d0
+	add.w	d0,d0
+	.endm
+	.macro	RAW9 t			| d0.w = 9 bits as they are
+	moveq	#9,d1
+	move.l	d7,d0
+	swap	d0
+	lsr.w	#7,d0
+	DROP	\t
+	.endm
 
-| const u8 *va_moves(const u8 *s, struct va_pt *p, u16 *way, int n,
-|                    const struct va_tab *t)
-|   A new key frame: the n > 0 points have arrived, which rounds them to
-|   whole pixels, and get their way to the next one.  Per point a byte: 0 = as
-|   before, x << 4 | y = change, 0x88 = x, y follow (+ 128).
-|   way: (x + 128) << 8 | y + 128; t: long speed_x[256], speed_y[256],
-|   word change[256] by the byte of the stream
-	.globl	va_moves
-va_moves:
-	movem.l	d2-d7/a2-a5,-(sp)
-	movem.l	44(sp),a0-a2
-	move.l	56(sp),d5
-	move.l	60(sp),a3		| speed_x
-	lea	1024(a3),a4		| speed_y
-	lea	1024(a4),a5		| change
-	move.l	#0xff80ff00,d6
-	move.l	#0x00400080,d7
-	subq.w	#1,d5
-	moveq	#0,d4
-1:	move.b	(a0)+,d4
-	bne.s	3f
-	addq.l	#2,a2
-2:	move.l	(a1),d1
-	and.l	d6,d1
-	or.l	d7,d1
-	move.l	d1,(a1)
-	addq.l	#8,a1
-	dbra	d5,1b
-	bra.s	9f
-3:	cmp.b	#0x88,d4
-	beq.s	5f
-	add.w	d4,d4
-	move.w	(a2),d0
-	add.w	0(a5,d4.w),d0
-	moveq	#0,d4
-4:	move.w	d0,(a2)
+| void va_decode(struct va_dec *d)
+|   The next picture: points move on, edges end, new points, new edges.  The
+|   bit stream is described in vecplay.c.
+|   d7 = the next bits (d6 + 16 of them), a0 = where they come from
+TGAP	=	1280			| offsets in the tables
+TSLOT	=	TGAP+512
+TDX	=	TSLOT+512
+TDY	=	TDX+512
+TMASK	=	TDY+512
+TPOINT	=	TMASK+512
+TESC	=	TPOINT+512
+	.globl	va_decode
+va_decode:
+	movem.l	d2-d7/a2-a6,-(sp)
+	move.l	48(sp),a6
+	move.l	(a6),a0
+	move.l	4(a6),d7
+	move.w	8(a6),d6
+	move.w	#255,d4
 	moveq	#0,d1
-	moveq	#0,d2
-	move.b	(a2)+,d1
-	move.b	(a2)+,d2
-	add.w	d1,d1
-	add.w	d1,d1
-	add.w	d2,d2
-	add.w	d2,d2
-	move.l	0(a3,d1.w),d0
-	add.l	0(a4,d2.w),d0
-	move.l	d0,4(a1)
+	| points in use
+	RAW9	d5
+	move.w	10(a6),d5
+	move.w	d0,10(a6)
+	move.l	16(a6),a2
+	tst.w	d5
+	beq	.Lmoved
+	| every point goes on as before, plus a common change, plus its own
+	lea	256(a2),a3
+	move.l	20(a6),a1
+	sub.l	a4,a4
+	sub.l	a5,a5
+	move.l	#0x80000000,a6		| (a new point: goes the way of the last)
+	PEEK				| the common change
+	lsr.w	#1,d0
+	move.b	0(a2,d0.w),d1
+	beq.s	1f
+	add.w	d0,d0
+	add.w	d0,d0
+	move.l	0(a3,d0.w),d2
+	DROP	d0
+	bra.s	2f
+1:	move.b	TESC+1(a2),d1
+	DROP	d0
+	bsr	.Lfar
+2:	move.l	d2,a4
+	subq.w	#1,d5
+.Lmove:	move.l	d7,d0
+	rol.l	#8,d0
+	and.w	d4,d0
+	move.b	0(a2,d0.w),d1
+	beq.s	.Lmesc
+	add.w	d0,d0
+	add.w	d0,d0
+	move.l	0(a3,d0.w),d2
+	lsl.l	d1,d7
+	sub.w	d1,d6
+	bmi.s	.Lmbits
+1:	move.l	4(a1),d3
+	cmp.l	a6,d3
+	beq.s	.Lmnew
+	add.l	a4,d3
+	add.l	d2,d3
+2:	move.l	d3,a5
+	add.l	d3,(a1)+
+	move.l	d3,(a1)+
+	dbra	d5,.Lmove
+	bra.s	.Lmoved
+.Lmnew:	move.l	a5,d3
+	add.l	d2,d3
 	bra.s	2b
-5:	move.b	(a0)+,d0
-	lsl.w	#8,d0
-	move.b	(a0)+,d0
-	bra.s	4b
-9:	movem.l	(sp)+,d2-d7/a2-a5	| (pointers are returned in a0)
+.Lmbits:
+	REFILL	d0
+	bra.s	1b
+.Lmesc:	move.b	TESC+1(a2),d1
+	DROP	d0
+	pea	1b(pc)
+| d2 = 8 bits for x, 8 for y
+.Lfar:	move.l	d7,d0
+	swap	d0
+	move.w	d0,d2
+	ext.w	d2
+	ext.l	d2
+	asr.w	#8,d0
+	swap	d0
+	clr.w	d0
+	add.l	d0,d2
+	swap	d7
+	clr.w	d7
+	sub.w	#16,d6
+	REFILL	d0
+	rts
+
+	| edges that end: the way back from the last one, the end of the list
+	| takes the place
+.Lmoved:
+	move.l	48(sp),a6
+	move.l	16(a6),a2
+	lea	TGAP(a2),a2
+	move.l	12(a6),a4
+	move.l	a4,a3
+	move.l	24(a6),a5
+1:	PEEK
+	move.b	0(a2,d0.w),d1
+	beq.s	3f
+	move.b	1(a2,d0.w),d0
+	and.w	d4,d0
+	DROP	d5
+	tst.w	d0
+	beq.s	4f
+2:	add.w	d0,d0
+	move.w	d0,d2
+	add.w	d0,d0
+	add.w	d2,d0
+	sub.w	d0,a3
+	movem.w	(a3),d0/d2/d3
+	eor.w	d3,0(a5,d0.w)
+	eor.w	d3,0(a5,d2.w)
+	subq.l	#6,a4
+	move.l	(a4),(a3)
+	move.w	4(a4),4(a3)
+	bra.s	1b
+3:	move.b	TESC-TGAP+3(a2),d1
+	DROP	d5
+	RAW9	d5
+	bra.s	2b
+
+	| new points: way to the next number, x and y against the last one
+4:	lea	TSLOT-TGAP(a2),a2
+	lea	TDX-TSLOT(a2),a3
+	move.l	20(a6),a1
+	subq.l	#8,a1
+	lea	TDY-TDX(a3),a6
+	moveq	#0,d2
+	moveq	#0,d3
+1:	PEEK
+	move.b	0(a2,d0.w),d1
+	beq	6f
+	move.b	1(a2,d0.w),d0
+	and.w	d4,d0
+	DROP	d5
+	tst.w	d0
+	beq	9f
+2:	lsl.w	#3,d0
+	add.w	d0,a1
+	PEEK
+	move.b	0(a3,d0.w),d1
+	beq	7f
+	move.b	1(a3,d0.w),d0
+	ext.w	d0
+	add.w	d0,d2
+	DROP	d5
+3:	PEEK
+	move.b	0(a6,d0.w),d1
+	beq	8f
+	move.b	1(a6,d0.w),d0
+	ext.w	d0
+	add.w	d0,d3
+	DROP	d5
+4:	move.w	d2,(a1)
+	move.w	d3,2(a1)
+	move.l	#0x80000000,4(a1)
+	bra	1b
+6:	move.b	TESC-TSLOT+5(a2),d1
+	DROP	d5
+	RAW9	d5
+	bra	2b
+7:	move.b	TESC-TDX+7(a3),d1
+	DROP	d5
+	RAW9	d5
+	move.w	d0,d2
+	bra	3b
+8:	move.b	TESC-TDY+9(a6),d1
+	DROP	d5
+	RAW9	d5
+	move.w	d0,d3
+	bra	4b
+
+	| new edges, as chains: a point, { planes, the next point }, 0
+9:	lea	TMASK-TSLOT(a2),a2
+	lea	TPOINT-TMASK(a2),a3
+.Lchain:
+	bsr.s	.Lpoint
+	bmi.s	9f
+1:	PEEK
+	move.b	0(a2,d0.w),d1
+	move.b	1(a2,d0.w),d0
+	and.w	d4,d0
+	DROP	d5
+	move.w	d0,d3
+	beq.s	.Lchain
+	cmp.w	#32,d3
+	bne.s	2f
+	move.w	0(a5,d2.w),d3		| what is missing here
+2:	eor.w	d3,0(a5,d2.w)
+	move.w	d2,(a4)+
+	bsr.s	.Lpoint
+	move.w	d2,(a4)+
+	move.w	d3,(a4)+
+	eor.w	d3,0(a5,d2.w)
+	bra.s	1b
+9:	move.l	48(sp),a6
+	move.l	a0,(a6)
+	move.l	d7,4(a6)
+	move.w	d6,8(a6)
+	move.l	a4,12(a6)
+	movem.l	(sp)+,d2-d7/a2-a6
+	rts
+| d2 = number of a point * 8, negative = no more
+.Lpoint:
+	PEEK
+	move.w	0(a3,d0.w),d2
+	moveq	#15,d1
+	and.w	d2,d1
+	beq.s	1f
+	asr.w	#1,d2
+	DROP	d5
+	and.w	#-8,d2
+	rts
+1:	move.b	TESC-TPOINT+13(a3),d1
+	DROP	d5
+	RAW9	d5
+	lsl.w	#3,d0
+	move.w	d0,d2
 	rts
 
 | u16 *va_edges(const struct va_edge *e, int n, const struct va_pt *p,
@@ -114,16 +285,10 @@ va_edges:
 	lea	512(a5),a6
 	subq.w	#1,d7
 2:	movem.w	(a0)+,d0-d2		| two points, planes
-	lea	0(a1,d0.w),a2
-	lea	0(a1,d1.w),a3
-	moveq	#0,d3
-	moveq	#0,d5
-	move.w	(a2)+,d4		| x0
-	move.b	(a2),d3			| y0
-	move.w	(a3)+,d6		| x1
-	move.b	(a3),d5			| y1
-	lsr.w	#7,d4
-	lsr.w	#7,d6
+	move.w	0(a1,d0.w),d4		| x0
+	move.w	2(a1,d0.w),d3		| y0
+	move.w	0(a1,d1.w),d6		| x1
+	move.w	2(a1,d1.w),d5		| y1
 	sub.w	d3,d5
 	beq.s	8f			| level: no dots
 	bpl.s	3f
@@ -257,14 +422,10 @@ va_draw:
 	subq.w	#1,d7
 	bmi	9f
 1:	movem.w	(a0)+,d0-d2		| two points, planes
-	moveq	#0,d3
-	moveq	#0,d5
 	move.w	0(a1,d0.w),d4		| x0
-	move.b	2(a1,d0.w),d3		| y0
+	move.w	2(a1,d0.w),d3		| y0
 	move.w	0(a1,d1.w),d6		| x1
-	move.b	2(a1,d1.w),d5		| y1
-	lsr.w	#7,d4
-	lsr.w	#7,d6
+	move.w	2(a1,d1.w),d5		| y1
 	sub.w	d3,d5
 	beq	8f			| level: no dots
 	bpl.s	2f

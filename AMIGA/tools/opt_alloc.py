@@ -17,6 +17,8 @@ P = 0.25                            # loudness exponent
 # costs (in units of loudness) of leaving out a note, stopping one early,
 # starting one late and playing one on the other side
 MISS, CUT, LATE, CROSS = 3.0, 4.0, 6.0, 4.0
+DRUM = 4.0                          # leaving out a drum costs so much more
+HOLE = 3.0                          # playing only some of the notes of a line
 
 
 def lib():
@@ -82,10 +84,21 @@ def band_energies(mod, ticks, chmap):
     return E
 
 
+def drums(ticks):
+    """the samples that are nearly always played at the same pitch"""
+    import collections
+    pitch, prev = collections.defaultdict(collections.Counter), {}
+    for mk, voices, tempo in ticks:
+        for ch, st in enumerate(voices):
+            if st is not None and st[4] is not None:
+                pitch[st[0]][int(round(st[2]))] += 1
+    return set(k for k, c in pitch.items() if sum(c.values()) >= 20 and max(c.values()) > 0.7 * sum(c.values()))
+
+
 def choose(mod, ticks, table, chmap, E=None, par=None, cap=None, xc=1.0):
     """out[tick, voice]: 0 off, 1 left, 2 right.  cap[tick]: voices the CPU can
     add to the 4 that Paula plays, xc: what each of them must be worth"""
-    par = dict(dict(miss=MISS, cut=CUT, late=LATE, cross=CROSS, p=P), **(par or {}))
+    par = dict(dict(miss=MISS, cut=CUT, late=LATE, cross=CROSS, p=P, drum=DRUM, hole=HOLE), **(par or {}))
     if E is None:
         E = band_energies(mod, ticks, chmap)
     nt = len(ticks)
@@ -110,11 +123,22 @@ def choose(mod, ticks, table, chmap, E=None, par=None, cap=None, xc=1.0):
     alone = (E ** par['p']).sum(2)
     a = 0.5 * aud + 0.15 * alone
     a = np.maximum(a, np.concatenate([a[1:], a[-1:]]))
+    # a note that follows another one of the same sample in its voice
+    dr = [k for k in drums(ticks) if not mod.samples[k - 1].loop]
+    line = np.zeros((nt, 8), np.float32)
+    w = np.ones((nt, 8), np.float32)
+    for vi in range(8):
+        for t in range(nt):
+            st = ticks[t][1][chmap[vi]] if chmap[vi] is not None else None
+            if st is None: continue
+            if st[0] in dr: w[t, vi] = par['drum']
+            b = ticks[t - 1][1][chmap[vi]] if t else None
+            line[t, vi] = b is not None and b[0] == st[0]
     c = np.ascontiguousarray
     out = np.zeros((nt, 8), np.uint8)
     fp = ctypes.POINTER(ctypes.c_float); up = ctypes.POINTER(ctypes.c_ubyte)
     fl = lambda x: c(x, np.float32)
-    args = [fl(E), fl(a * par['miss']), fl(a * par['cut']), fl(a * par['late'])]
+    args = [fl(E), fl(a * w * par['miss']), fl(a * par['cut']), fl(a * par['late']), fl(a * line * par['hole'])]
     fc = ctypes.c_float
     cap = c(np.zeros(nt) if cap is None else cap, np.uint8)
     xc = fl(np.broadcast_to(xc, nt))

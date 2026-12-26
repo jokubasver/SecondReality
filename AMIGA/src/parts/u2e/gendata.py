@@ -8,4 +8,4 @@ out = sys.argv[1]
 visu2c.convert('U2E', 'u2e', out, ncolors=31, color_base=1)     # for vadump
 # 35 animation frames per second
 if __name__ == '__main__':
-    vecanim.build('U2E', 'u2e', out, 0, 7, 10, 4, price=16, area=12, thin=0.45)
+    vecanim.build('U2E', 'u2e', out, 7, 10, 5, {2: 86000, 3: 150000}, come=(20, .7), go=(8, .45), wide=3.0)

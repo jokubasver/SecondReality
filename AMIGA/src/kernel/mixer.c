@@ -28,10 +28,13 @@ void mix_sets(u8 *out, int n, struct mixv *v);
 void mix_adds(u8 *out, int n, struct mixv *v);
 void mix_setf(u8 *out, int n, struct mixv *v);
 void mix_addf(u8 *out, int n, struct mixv *v);
+void mix_pair(u8 *out, int n, struct mixv *v, const u8 *lead);
+void mix_two(u8 *out, int n, const u8 *a, const u8 *b);
 
 struct voice {
     u8 on;
-    u8 q;                           /* volume 0..32 */
+    u8 q;                           /* volume 0..32; 128: at half the rate
+                                     * when added to another voice */
     u16 step;                       /* 4.12 */
     const u8 *smp;                  /* sample start */
     u32 end;                        /* bytes: loop end or sample end */
@@ -83,7 +86,7 @@ void k_mix_init(void)
     int q, u;
     for (q = 0; q <= 32; q++)
         for (u = 0; u < 256; u++)
-            voltab[q][u] = ((s8)u * q + 16) >> 5;
+            voltab[q][u] = ((((s8)u & ~1) * 2 + 1) * q + 31) >> 6;
     /* level 2 is only requested by k_ring_tick (and the keyboard) */
     CIAA_ICR = 0x7f;
     (void)CIAA_ICR;
@@ -143,7 +146,8 @@ void k_ring_stop(int c)
 
 int k_ring_on(int c) { return ring[c].on; }
 
-/* one more tick (clocks: its length) has been read from the stream */
+/* one more tick (clocks: its length) has been read from the stream; the
+ * number of samples is always even */
 void k_ring_tick(u32 clocks, const u16 *per)
 {
     int c, any = 0;
@@ -152,8 +156,8 @@ void k_ring_tick(u32 clocks, const u16 *per)
         u16 n;
         if (!ring[c].on) continue;
         r = ring[c].rem + clocks;
-        __asm__("divu.w %1,%0" : "+d"(r) : "dm"(per[c]));
-        n = r;
+        __asm__("divu.w %1,%0" : "+d"(r) : "d"((u16)(per[c] * 2)));
+        n = (u16)r * 2;
         ring[c].rem = r >> 16;
         if (!jlen[c]) jpos[c] = ring[c].wr;
         jlen[c] += n;
@@ -165,9 +169,8 @@ void k_ring_tick(u32 clocks, const u16 *per)
 }
 
 /* ------------------------------------------------------------- mixing */
-/* takes over the changes for channel c, whose samples go to ring position
- * wr next */
-static void take_pending(int c, u16 wr)
+/* takes over the changes for channel c */
+static __attribute__((noinline)) void take_pending(int c)
 {
     int v;
     for (v = c * 2; v < c * 2 + 2; v++) {
@@ -181,20 +184,31 @@ static void take_pending(int c, u16 wr)
         if (f & P_TRIG) {
             m->smp = p->smp; m->end = p->end; m->ll = p->ll;
             m->ipos = p->ipos; m->frac = 0;
-            /* the voice that is only copied: even addresses to even ones */
-            if (m->step == 0x1000 && ((m->ipos ^ wr) & 1) && m->ipos + 1 < m->end)
-                m->ipos++;
             m->on = m->ipos < m->end;
+        }
+        /* a voice that is only copied: words */
+        if (m->step == 0x1000) {
+            m->ipos &= ~1;
+            m->frac = 0;
         }
     }
 }
 
+static __attribute__((noinline)) void wrap(struct voice *m)
+{
+    if (m->ipos < m->end) return;
+    if (m->ll)
+        do m->ipos -= m->ll; while (m->ipos >= m->end);
+    else
+        m->on = 0;
+}
+
 /* n samples of voice m to out; the first voice is written (and silence
  * after its end), the second added */
-static void run(struct voice *m, u8 *out, int n, int add)
+static __attribute__((noinline)) void run(struct voice *m, u8 *out, int n, int add)
 {
     struct mixv x;
-    x.tab = vt[m->q];
+    x.tab = vt[m->q & 63];
     x.step = (u32)(m->step & 0xfff) << 20 | m->step >> 12;
     while (n > 0 && m->on) {
         u32 left = m->end - m->ipos;
@@ -220,17 +234,57 @@ static void run(struct voice *m, u8 *out, int n, int add)
             m->ipos += x.pos & 0xffff;
             m->frac = x.pos >> 16;
         }
-        if (m->ipos >= m->end) {
-            if (m->ll)
-                do m->ipos -= m->ll; while (m->ipos >= m->end);
-            else
-                m->on = 0;
-        }
+        wrap(m);
         out += seg;
         n -= seg;
     }
     if (n > 0 && !add)
         memset(out, 0, n);
+}
+
+/* Both voices at once, where that can be done: a at the ring's rate and
+ * full volume, b likewise or at half the rate.  Returns the number of
+ * samples written; at least one of the voices has ended if that is not n. */
+static __attribute__((noinline)) int run2(struct voice *a, struct voice *b, u8 *out, int n)
+{
+    int k = 0;
+    struct mixv x;
+    u16 st = b->step;
+    if (a->step != 0x1000 || a->q != 32 || !(b->q & 128 || (st == 0x1000 && b->q == 32)))
+        return 0;
+    x.tab = vt[b->q & 63];
+    x.step = (u32)(st << 1 & 0xfff) << 20 | st >> 11;
+    while (n > 0 && a->on && b->on) {
+        const u8 *lead = a->smp + a->ipos;
+        u32 left = a->end - a->ipos, s;
+        int seg = n;
+        if (seg > left) seg = left;
+        left = b->end - b->ipos;
+        if (b->q & 128) {
+            if ((mulu16(seg, st) >> 12) + 2 > left) {
+                s = (u32)st << 5;
+                left = ((left << 16) - b->frac + s - 1) / s * 2;
+                if (seg > left) seg = left;
+            }
+            x.base = b->smp + b->ipos;
+            x.pos = (u32)b->frac << 16;
+            mix_pair(out, seg, &x, lead);
+            s = (mulu16(seg, st) << 4) + b->frac;
+            b->ipos += s >> 16;
+            b->frac = s;
+        } else {
+            if (seg > left) seg = left;
+            mix_two(out, seg, lead, b->smp + b->ipos);
+            b->ipos += seg;
+        }
+        a->ipos += seg;
+        wrap(a);
+        wrap(b);
+        out += seg;
+        n -= seg;
+        k += seg;
+    }
+    return k;
 }
 
 /* level 2: writes the samples of the next tick */
@@ -248,19 +302,24 @@ void k_mix_run(void)
         n = jlen[c];
         p = jpos[c];
         jlen[c] = 0;
-        take_pending(c, p);
+        take_pending(c);
         k_set_ipl(2);
         if (n > RING_SIZE) n = RING_SIZE;
         while (n) {
-            struct voice *a = &mv[c * 2];
+            struct voice *a = &mv[c * 2], *b;
             u16 seg = RING_SIZE - p;
             u8 *dst = RINGBUF(c) + p, *out = fbuf ? fbuf + (p & 3) : dst;
             if (seg > n) seg = n;
-            if (!a->on) {
-                run(a + 1, out, seg, 0);
-            } else {
-                run(a, out, seg, 0);
-                if (a[1].on) run(a + 1, out, seg, 1);
+            int k = 0;
+            /* (the voice that is copied first) */
+            if (a[1].on && a[1].step == 0x1000 && a[1].q == 32 && !(a->step == 0x1000 && a->q == 32)) b = a++;
+            else b = a + 1;
+            if (a->on && b->on) k = run2(a, b, out, seg);
+            if (k < seg) {
+                if (a->on) {
+                    run(a, out + k, seg - k, 0);
+                    if (b->on) run(b, out + k, seg - k, 1);
+                } else run(b, out + k, seg - k, 0);
             }
             if (fbuf) memcpy(dst, out, seg);
             p = (p + seg) & (RING_SIZE - 1);
@@ -277,6 +336,8 @@ void k_mix_run(void)
 void k_mix_reset(void)
 {
     int c;
-    for (c = 0; c < 4; c++)
+    for (c = 0; c < 4; c++) {
         k_ring_stop(c);
+        ring[c].wr = 0;
+    }
 }

@@ -45,9 +45,7 @@ gl_project:
 5:	cmp.w	a4,d1
 	ble.s	6f
 	move.w	d1,a4
-6:	lsl.w	#7,d0
-	move.w	d0,(a2)+
-	lsl.w	#8,d1
+6:	move.w	d0,(a2)+
 	move.w	d1,(a2)+
 	addq.l	#4,a2
 	dbra	d7,1b

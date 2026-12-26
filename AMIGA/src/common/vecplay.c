@@ -3,43 +3,48 @@
  *
  * The flights of the VISU parts always run the same way, so everything up
  * to the visible outlines is worked out when building (tools/planarmap.py,
- * tools/vecanim.py).  Here the blitter draws the outlines, one dot per row,
- * into the bitplanes in which the colours on their two sides differ, and
- * one fill per plane turns them into areas: no pixel is painted twice.
- *
- * Key frames hold points and edges; in between the points move in straight
- * lines, so pictures can be made for every screen refresh.
+ * tools/vecanim.py): points on whole pixels and the edges between them, for
+ * every picture that is shown.  Here the blitter draws the outlines, one dot
+ * per row, into the bitplanes in which the colours on their two sides
+ * differ, and one fill per plane turns them into areas: no pixel is painted
+ * twice.
  *
  * Three buffers and a queue of blits run by the blitter's interrupt: while
  * one picture is filled and the next buffer cleared, the CPU works out the
  * lines of the next picture.
  *
- * Streams, per key frame:
- *   pal     n << 4 | fields - 1 << 1 | step - 1, n * { index << 4 | r,
- *           g << 4 | b }, per plane { first word, words, first row, rows }
- *           (area with dots); fields to the next key frame; step = screen
- *           refreshes between pictures on a plain A500
- *   edges   n (255: + the next byte), n * way down the list to the next edge
- *           that ends (0 = 255 more; the last edge takes its place),
- *           { planes << 4 | n, n * { point, point } } new edges, 0
- *   pts     points in use, n0, n1, (n0 + n1) * { number, x, y, way } new
- *           points (x + 256 for the last n1); way as below, against the new
- *           point before
- *   moves   per point in use the way to the next key frame: change against
- *           the last one, x << 4 | y, or 0x88, x + 128, y + 128
+ * Streams, per picture:
+ *   head    fields to the next picture - 1 << 6 | colours n, planes with a
+ *           new area, per such plane { first word, words, first row, rows },
+ *           n * { number, r, g << 4 | b }
+ *   bits    Huffman codes, the rare values as they are (vecasm.S):
+ *           points in use (9 bits);
+ *           common change of the ways of all points; per point (of the last
+ *           picture) the change of its way: they move on by it;
+ *           edges that end: way back in the list, 0 = no more;
+ *           new points: way to the number, x, y against the last one; 0;
+ *           new edges as chains: point, { planes, point }, 0; no more
  */
 #include "vecplay.h"
 
-#define MAXPT 256
+#define MAXPT 512
 #define MAXEDGE 512
+#define PLANES 5
 
-struct va_pt { u32 pos, speed; };           /* see vecasm.S */
+struct va_pt { s16 x, y; s32 way; };
 struct va_edge { s16 a, b, planes; };       /* points as byte offsets */
-struct va_tab { u32 speed_x[256], speed_y[256]; u16 change[256]; };
 struct va_scr { u16 row[256]; u32 column[320]; };
+struct va_dec {                             /* see vecasm.S */
+    const u16 *bits;
+    u32 buf;
+    s16 left, npt;
+    struct va_edge *end;
+    const u16 *tab;
+    struct va_pt *pt;
+    s16 *open;                              /* planes of the edges at a point */
+};
 
-void va_points(struct va_pt *p, int n, int adv);
-const u8 *va_moves(const u8 *s, struct va_pt *p, u16 *way, int n, const struct va_tab *t);
+void va_decode(struct va_dec *d);
 u16 *va_edges(const struct va_edge *e, int n, const struct va_pt *p, u16 *list, const struct va_scr *t);
 void va_lines(const u16 *list, const u16 *end, u8 *planes);
 void va_draw(const struct va_edge *e, int n, const struct va_pt *p, u8 *planes, const struct va_scr *t);
@@ -49,19 +54,18 @@ u32 *va_cop[3];
 void (*va_colours)(int b, const u16 *pal);
 
 static struct va_anim A;
-static const u8 *s_pal, *s_pts, *s_edges, *s_moves;
-static struct va_pt pt[MAXPT + 3];
-static u16 way[MAXPT];                      /* to the next key frame */
+static const u8 *head;
+static struct va_dec dec;
+static struct va_pt pt[MAXPT];
+static s16 open[MAXPT * 4];                 /* (as far apart as the points) */
 static struct va_edge edge[MAXEDGE];
 static u16 list[MAXEDGE * 8];
-static struct va_tab *tabs[8], *tab;        /* by fields between key frames */
 static struct va_scr scr;
-static u16 pal[16];
-static int nedge, npt, key, sub, step, fields, stride;
-static u32 at;                              /* field the points are at */
+static u16 pal[32];
+static int key, fields, stride;
 
 struct rect { u8 x, w, y, h; };
-static struct rect now[4], used[3][4];
+static struct rect now[PLANES], used[3][PLANES];
 
 /* pictures: number n is in buffer n % 3 */
 static int n_drawn;
@@ -191,148 +195,51 @@ static void vbl(void)
     }
 }
 
-/* ------------------------------------------------------------ key frames */
 static void next_key(void)
 {
-    int n, i, k, w;
-    const u8 *s;
-    struct va_edge *e;
-    /* colours, areas */
-    s = s_pal;
-    n = *s >> 4;
-    step = (*s & 1) + 1;
-    fields = (*s++ >> 1 & 7) + 1;
-    tab = tabs[fields - 1];
-    while (n--) {
-        pal[s[0] >> 4] = ((s[0] & 15) << 8) | s[1];
-        s += 2;
-    }
-    for (i = 0; i < A.planes; i++, s += 4) {
-        now[i].x = s[0];
-        now[i].w = s[1];
-        now[i].y = s[2];
-        now[i].h = s[3];
-    }
-    s_pal = s;
-    /* edges */
-    s = s_edges;
-    n = *s++;
-    if (n == 255)
-        n += *s++;
-    e = edge + nedge;
-    {
-        struct va_edge *last = e;
-        while (n--) {
-            while (*s == 0) {
-                e -= 255;
-                s++;
-            }
-            e -= *s++;
-            *e = *--last;
+    const u8 *s = head;
+    int n = *s++, i, k;
+    fields = (n >> 6) + 1;
+    k = *s++;
+    for (i = 0; k; i++, k >>= 1)
+        if (k & 1) {
+            now[i].x = *s++;
+            now[i].w = *s++;
+            now[i].y = *s++;
+            now[i].h = *s++;
         }
-        e = last;
-    }
-    while ((k = *s++) != 0) {
-        n = k & 15;
-        k >>= 4;
-        while (n--) {
-            e->a = s[0] << 3;
-            e->b = s[1] << 3;
-            e->planes = k;
-            e++;
-            s += 2;
-        }
-    }
-    nedge = e - edge;
-    s_edges = s;
-    /* new points */
-    s = s_pts;
-    npt = s[0];
-    n = s[1];
-    k = s[2];
-    s += 3;
-    w = 0x8080;
-    for (i = 0; ; n = k, k = 0, i = 256) {
-        while (n--) {
-            struct va_pt *p = &pt[s[0]];
-            u16 *q = &way[s[0]];
-            p->pos = ((u32)(i + s[1]) << 23 | s[2] << 8) + 0x00400080;
-            if (s[3] == 0x88) {
-                w = s[4] << 8 | s[5];
-                s += 2;
-            } else {
-                w += tab->change[s[3]];
-            }
-            *q = w;
-            p->speed = tab->speed_x[(w >> 8) & 255] + tab->speed_y[w & 255];
-            s += 4;
-        }
-        if (i) break;
-    }
-    s_pts = s;
-    /* where they go */
-    if (npt)
-        s_moves = va_moves(s_moves, pt, way, npt, tab);
-}
-
-static void move(int n)
-{
-    if (!npt)
-        return;
-    for (; n > 2; n -= 2)
-        va_points(pt, npt, 2);
-    if (n)
-        va_points(pt, npt, n);
-}
-
-/* moves the points on to field f of the animation; 0 = over */
-static int advance(u32 f)
-{
-    int n = f - at;
-    at = f;
-    while (n >= fields - sub) {
-        move(fields - sub);
-        n -= fields - sub;
-        if (++key >= A.keys - 1)
-            return 0;
-        next_key();
-        sub = 0;
-    }
-    move(n);
-    sub += n;
-    return 1;
+    for (n &= 63; n--; s += 3)
+        pal[s[0]] = s[1] << 8 | s[2];
+    head = s;
+    va_decode(&dec);
+    key++;
 }
 
 /* -------------------------------------------------------------- pictures */
 void va_init(const struct va_anim *a)
 {
-    int i, f;
+    int i;
     A = *a;
     stride = A.planes * 40;
-    s_pal = A.pal;
-    s_pts = A.pts;
-    s_edges = A.edges;
-    s_moves = A.moves;
-    for (f = 1; f <= 8; f++) {
-        if (!(A.durations >> (f - 1) & 1) && f > 1) continue;
-        tab = tabs[f - 1] = k_alloc(sizeof(*tab));
-        for (i = 0; i < 256; i++) {
-            int v = i - 128, r = v < 0 ? -(f >> 1) : f >> 1;
-            tab->speed_x[i] = (u32)((v * 128 + r) / f) << 16;
-            tab->speed_y[i] = (v * 256 + r) / f;
-            tab->change[i] = ((s8)i >> 4) * 256 + ((s8)(i << 4) >> 4);
-        }
-    }
+    head = A.head;
+    memset(pt, 0, sizeof(pt));
+    memset(open, 0, sizeof(open));
+    memset(pal, 0, sizeof(pal));
+    dec.bits = A.bits + 2;
+    dec.buf = *(const u32 *)A.bits;
+    dec.left = 16;
+    dec.npt = 0;
+    dec.end = edge;
+    dec.tab = A.tab;
+    dec.pt = pt;
+    dec.open = open;
     for (i = 0; i < 256; i++)
         scr.row[i] = i * stride;
     for (i = 0; i < 320; i++)
         scr.column[i] = (u32)((i & 15) << 12 | 0x0b4a) << 16 | (i >> 4) * 2;
-    nedge = npt = 0;
     key = 0;
-    sub = at = 0;
     n_drawn = n_ready = n_shown = 0;
     started = 0;
-    next_key();
     cop_switch = k_alloc(5 * 4);
     cop_switch[0] = CWAIT(SWITCH, 0x07);
     cop_switch[1] = CMOVE(R_COP2LCH, 0);    /* (filled in by vbl) */
@@ -345,17 +252,10 @@ void va_init(const struct va_anim *a)
 
 static u32 base;                            /* k_frames when the animation started */
 
-/* the field the next picture is for, step fields after the last one */
-static u32 next_field(int step)
+/* how many fields the next picture will be late */
+static int late(u32 t)
 {
-    u32 t = 0;
-    if (n_drawn) {
-        s32 ahead = k_frames - base + 2;
-        t = t_last + step;
-        if (started && (s32)t < ahead - 1)
-            t = ahead;                      /* too slow: leave some out */
-    }
-    return t_last = t;
+    return started ? (int)(k_frames - base + 1 - t) : 0;
 }
 
 /* Hands the picture over: it is filled and shows up at its time; the next
@@ -385,18 +285,20 @@ static void finish(int fill)
     k_set_ipl(0);
 }
 
-/* until the last picture is filled and the next buffer cleared */
+/* until the last picture is filled and the next buffer cleared (or, when there
+ * was nothing in it, just off the screen) */
 static void wait_queue(void)
 {
-    while (q_busy)
+    while (q_busy || (n_drawn > 2 && n_shown < n_drawn - 1))
         ;
     INTENA = INTF_BLIT;
     k_wait_blitter();
 }
 
 #ifdef VAPROF
-/* per picture: field, points, edges, lines of the screen for each step */
-#define PROFN 700
+/* per picture: time (lines of the screen), decoding, lines worked out,
+ * waiting, drawing; field, points, edges */
+#define PROFN 1300
 static u16 *prof;
 static u32 prof_t;
 static u32 prof_now(void)
@@ -418,18 +320,23 @@ static void prof_mark(int n)
 
 int va_frame(void)
 {
-    int b = n_drawn % 3, i, ahead;
+    int b = n_drawn % 3, n;
     u16 *end = list;
     k_free_old();
     prof_mark(0);
-    if (!advance(next_field(step)))
-        return 0;
+    do {
+        u32 t = key ? t_last + fields : 0;
+        if (key >= A.keys)
+            return 0;
+        next_key();
+        t_last = t;
+    } while (late(t_last) > 3 && key < A.keys);     /* (much too slow: leave some out) */
+    n = dec.end - edge;
     prof_mark(1);
     /* while the last picture is still being filled the CPU can prepare the
      * lines; else it does so between them */
-    ahead = nedge && q_busy;
-    if (ahead)
-        end = va_edges(edge, nedge, pt, list, &scr);
+    if (n && q_busy)
+        end = va_edges(edge, n, pt, list, &scr);
     prof_mark(2);
     wait_queue();
     prof_mark(3);
@@ -441,31 +348,36 @@ int va_frame(void)
     BLTCMOD = stride;
     BLTDMOD = stride;
     BLTAPT = 0;
-    if (ahead)
+    if (end != list)
         va_lines(list, end, va_buf[b]);
     else
-        va_draw(edge, nedge, pt, va_buf[b], &scr);
+        va_draw(edge, n, pt, va_buf[b], &scr);
     prof_mark(4);
 #ifdef VAPROF
     if (n_drawn < PROFN) {
         prof[n_drawn * 8 + 5] = t_last;
-        prof[n_drawn * 8 + 6] = npt;
-        prof[n_drawn * 8 + 7] = nedge | step << 12;
+        prof[n_drawn * 8 + 6] = dec.npt;
+        prof[n_drawn * 8 + 7] = n | fields << 12;
     }
 #endif
-    for (i = 0; i < 4; i++)
-        used[b][i] = now[i];
+    memcpy(used[b], now, sizeof(now));
     finish(1);
     return 1;
 }
 
-u32 va_next(void) { return next_field(1); }
+u32 va_next(void)
+{
+    t_last = n_drawn ? t_last + 1 : 0;
+    if (late(t_last) > 1)
+        t_last += late(t_last);
+    return t_last;
+}
 
 int va_picture(int x, int w, int y, int h)
 {
     int b = n_drawn % 3, i;
     wait_queue();
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < A.planes; i++) {
         used[b][i].x = x;
         used[b][i].w = w;
         used[b][i].y = y;

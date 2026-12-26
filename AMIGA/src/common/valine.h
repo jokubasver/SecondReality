@@ -7,7 +7,7 @@
 #define VALINE_H
 #include "kernel.h"
 
-struct va_pt { u32 pos, speed; };       /* x << 23 | y << 8 */
+struct va_pt { s16 x, y; s32 way; };    /* (way: for vecplay.c) */
 struct va_edge { s16 a, b, planes; };   /* points as byte offsets */
 struct va_scr { u16 row[256]; u32 column[320]; };
 void va_draw(const struct va_edge *e, int n, const struct va_pt *p, u8 *planes, const struct va_scr *t);
@@ -49,8 +49,10 @@ static struct va_edge *va_ce;           /* the next free edge */
 static void va_segment(int x0, int y0, int x1, int y1, int planes)
 {
     if (y0 >= y1) return;
-    va_cpt[0].pos = (u32)x0 << 23 | (u32)y0 << 8;
-    va_cpt[1].pos = (u32)x1 << 23 | (u32)y1 << 8;
+    va_cpt[0].x = x0;
+    va_cpt[0].y = y0;
+    va_cpt[1].x = x1;
+    va_cpt[1].y = y1;
     va_ce->a = va_coff;
     va_ce->b = va_coff + 8;
     va_ce->planes = planes;

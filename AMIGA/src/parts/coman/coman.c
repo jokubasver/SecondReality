@@ -14,7 +14,7 @@
 #include "coman_data.h"
 
 #define LINE0 0x48
-#define LSLOT 172               /* bytes per line in the copper list */
+#define LSLOT 176               /* bytes per line in the copper list */
 #define NL (2 * ROWS)           /* lines the landscape can reach */
 #define TOP0 (190 - NL)         /* where they are (vbuf row 60) */
 #define COLS 40
@@ -30,7 +30,11 @@ void vox(struct view *v, struct col *c, int n);
 
 static u8 *lines;
 
-/* the landscape's lines from screen line top on (0..199 are shown) */
+/* The landscape's lines from screen line top on (0..199 are shown).  The list
+ * ends after 199, or before the first line when all of them are below.  (A
+ * line's last MOVEs come so late that the copper is already in the next one
+ * when it gets to its WAIT, also after line 255; only when the first line is
+ * further down it has to wait for the end of 255.) */
 static void place(int top)
 {
     static int old;
@@ -38,14 +42,12 @@ static void place(int top)
     u8 *p = lines;
     for (i = 0; i < NL; i++, p += LSLOT)
         *p += d;                        /* the line it waits for */
-    /* after line 255 the copper must wait for its end, after 199 is the end */
     for (i = 0; i < 2; i++) {
-        y = 255 - LINE0 - old;
-        if (y >= 0 && y < NL) *(u32 *)(lines + y * LSLOT + LSLOT - 4) = i ? CWAIT_PAL : CMOVE(0x1fe, 0);
         y = 199 - old;
         if (y >= 0 && y < NL) *(u32 *)(lines + y * LSLOT + LSLOT - 4) = i ? CEND : CMOVE(0x1fe, 0);
         old = top;
     }
+    ((u32 *)lines)[-1] = top > 199 ? CEND : top > 255 - LINE0 ? CWAIT_PAL : CMOVE(0x1fe, 0);
 }
 
 void part_main(void)
@@ -62,16 +64,18 @@ void part_main(void)
     v.cols = (const u16 *)(cols - COL0 * 64);
     v.w1mid = (const s16 *)((const u8 *)w1 + 32768);
     v.w2mid = (const s16 *)((const u8 *)w2 + 32768);
-    cop = c = k_alloc(4 * 4 + NL * LSLOT);
+    cop = c = k_alloc(5 * 4 + NL * LSLOT);
     *c++ = CMOVE(R_BPLCON0, 0x0200);
     *c++ = CMOVE(R_COLOR00, 0);
     /* (the lines are moved while it waits here) */
     *c++ = CWAIT(LINE0 + TOP0 - 2, 0x06);
+    *c++ = CMOVE(0x1fe, 0);
     lines = (u8 *)c;
     for (i = 0; i < NL; i++) {
         *c++ = CWAIT((LINE0 + i) & 0xff, 0x3a + (i & 1) * 2);
         for (a = 0; a < COLS + 1; a++)
             *c++ = CMOVE(R_COLOR00, 0);
+        *c++ = CMOVE(0x1fe, 0);
         *c++ = CMOVE(0x1fe, 0);
     }
     *c++ = CEND;
@@ -99,8 +103,11 @@ void part_main(void)
             if (frame < 400 && startrise > 0)
                 startrise--;
         }
-        if (startrise != shown)
+        if (startrise != shown) {
+            if (!shown)
+                k_waitvbl();            /* (else it has just come) */
             place(TOP0 + (shown = startrise));
+        }
         /* camera: the original moves once per drawn frame (35 Hz), here it
          * is 0.7 of that per 50 Hz frame */
         for (; last < f; last++) {

@@ -43,12 +43,17 @@ def areas(g):
     return p[0] if len(p) == 1 else shapely.MultiPolygon(p) if p else None
 
 
+def polygon(ids):
+    """what a polygon is, from picture to picture: its object and vertices"""
+    return ids[0][0], frozenset(z for v in ids for z in v[1:] if z >= 0)
+
+
 def planar(args):
-    """-> faces [(colour or -1 = nothing there, area)], edges
-    {(x0, y0, x1, y1): (face, face)}, names {(x, y): (vertices, lines)}: which
-    vertices of the model a point is, and which of its edges (or borders)
-    meet there, to follow it from frame to frame"""
-    polys, w, h, min_area, thin = args
+    """-> faces [(number of the polygon or -1 = nothing there, area,
+    perimeter)], edges {((x, y), (x, y)): (face, face)}, names {(x, y):
+    (vertices, lines)}: which vertices of the model a point is, and which of
+    its edges (or borders) meet there, to follow it from picture to picture"""
+    polys, w, h = args
     win = box(0, 0, w, h)
     occ, vis = None, []
     for num, (col, pts, ids) in reversed(list(enumerate(polys))):
@@ -63,12 +68,12 @@ def planar(args):
         v = p if occ is None else shapely.difference(p, occ, grid_size=1)
         occ = p if occ is None else areas(shapely.union(occ, p, grid_size=1))
         for q in parts(v):
-            vis.append((col, q, num))
+            vis.append((num, q))
     if not vis:
-        return [(-1, w * h)], {}, {}
-    lines = shapely.union_all([win.boundary] + [q.boundary for c, q, n in vis], grid_size=1)
+        return [(-1, w * h, 2 * (w + h))], {}, {}
+    lines = shapely.union_all([win.boundary] + [q.boundary for n, q in vis], grid_size=1)
     faces = list(polygonize(getattr(lines, 'geoms', [lines])))
-    tree = shapely.STRtree([q for c, q, n in vis])
+    tree = shapely.STRtree([q for n, q in vis])
     fc = []
     for f in faces:
         pt = f.representative_point()
@@ -77,45 +82,17 @@ def planar(args):
             if vis[k][1].covers(pt):
                 best = vis[k][0]
                 break
-        fc.append([best, f.area])
+        fc.append((best, f.area, f.length))
     # edges with the faces on both sides
     ed = {}
     for i, f in enumerate(faces):
         for r in [f.exterior] + list(f.interiors):
             c = [(int(round(x)), int(round(y))) for x, y in r.coords]
             for a, b in zip(c, c[1:]):
-                if a == b:
-                    continue
-                k = (a, b) if a < b else (b, a)
-                ed.setdefault(k, []).append(i)
-    ed = {k: (v + [None])[:2] for k, v in ed.items()}
-    # tiny and sliver faces join the neighbour they share the most with
-    per = [0.0] * len(faces)
-    for (a, b), v in ed.items():
-        L = ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
-        for q in v:
-            if q is not None:
-                per[q] += L
-    for i in sorted(range(len(faces)), key=lambda i: fc[i][1]):
-        if fc[i][1] >= min_area and fc[i][1] >= thin * per[i]:
-            continue
-        share = {}
-        for (a, b), v in ed.items():
-            if i in v:
-                o = v[0] if v[1] == i else v[1]
-                if o is not None and o != i:
-                    L = ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
-                    share[o] = share.get(o, 0) + L
-        if share:
-            # small things must not dissolve into nothing
-            o = max(share, key=lambda q: share[q] * (0.02 if fc[q][0] < 0 and fc[i][0] >= 0 else 1))
-            fc[i][0] = fc[o][0]
-            for k, v in ed.items():
-                if i in v:
-                    ed[k] = [o if q == i else q for q in v]
-            fc[o][1] += fc[i][1]
-    ed = {k: v for k, v in ed.items() if v[0] != v[1]}
-    return fc, ed, names(set(p for k in ed for p in k), [polys[n] for n in sorted(set(n for c, q, n in vis))], w, h)
+                if a != b:
+                    ed.setdefault((a, b) if a < b else (b, a), []).append(i)
+    ed = {k: tuple((v + [None])[:2]) for k, v in ed.items()}
+    return fc, ed, names(set(p for k in ed for p in k), [polys[n] for n in sorted(set(n for n, q in vis))], w, h)
 
 
 def names(points, polys, w, h):

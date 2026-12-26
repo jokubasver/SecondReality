@@ -13,7 +13,7 @@
 |     lines; end: the cell above the landscape as it is on the screen;
 |     first: 2 * the step to start at (a little before the last first hit)
 
-LSLOT = 172
+LSLOT = 176
 FIRST = 8
 
 	.text

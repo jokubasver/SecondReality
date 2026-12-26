@@ -73,9 +73,12 @@ cube_edge:
 |   On a row the texture is walked in a straight line, so the texels are
 |   always as far apart, and from one row to the next this changes only a
 |   little: a row is a run of  move.l offset(a0),-(a1),  and the offsets are
-|   renewed when they are off by more than about a texel.
+|   renewed when they are off by too much.  The texel in the middle of a row is
+|   always the right one, so that half of this error is left at either end.
 BAND = 4				| rows from check to check
 BIAS = 128				| keeps the columns' part positive
+TOLU = 1024				| a texel and 1.5 rows over a whole row
+TOLV = 384
 MAXW = 80
 ROWS = 0				| on the stack
 WIDTH = 2
@@ -87,7 +90,8 @@ W = 14					| texels of the band's middle row
 MID = 16
 DU = 20					| the last steps worked out
 DV = 24
-FRAME = 28
+CORR = 28				| u, v from a place in a texel to its middle
+FRAME = 60
 
 	.globl	cube_face
 cube_face:
@@ -100,7 +104,6 @@ cube_face:
 	move.w	(a0)+,WIDTH(sp)
 	move.l	#0x7fff7fff,ODU(sp)
 	lea	.Lcells(pc),a2
-	lea	-BIAS(a6),a6
 	moveq	#40,d5
 	moveq	#-4,d6
 
@@ -191,6 +194,33 @@ cube_face:
 	dbra	d0,1b
 	jsr	k_flush_cache
 	movem.l	(sp)+,d5/d7
+	move.w	ODU(sp),d0		| 7/16, 5/16 ... -7/16 of the steps
+	move.w	ODV(sp),d1
+	move.w	d0,d2
+	move.w	d1,d3
+	asr.w	#3,d2
+	asr.w	#3,d3
+	swap	d2
+	clr.w	d2
+	ext.l	d3
+	add.l	d3,d2
+	move.w	d0,d4
+	asr.w	#1,d0
+	asr.w	#4,d4
+	sub.w	d4,d0
+	swap	d0
+	clr.w	d0
+	move.w	d1,d4
+	asr.w	#1,d1
+	asr.w	#4,d4
+	sub.w	d4,d1
+	ext.l	d1
+	add.l	d1,d0
+	lea	CORR(sp),a0
+	.rept	8
+	move.l	d0,(a0)+
+	sub.l	d2,d0
+	.endr
 
 .Lrow:	| one row: texels d0 to d1 (rather one more than one too few, the
 	| outlines are in other bitplanes)
@@ -199,10 +229,30 @@ cube_face:
 	move.b	(a4),d1
 	ext.w	d1
 	addq.w	#1,d1
-	move.w	4(a3),d2
-	move.b	2(a3),d2
-	and.w	d6,d2
-	lea	0(a6,d2.w),a0
+	move.w	(a4),d4			| the middle of the row
+	sub.w	(a3),d4
+	asr.w	#1,d4			| (may be just below 0)
+	add.w	(a3),d4
+	move.l	2(a3),d2
+	add.l	2(a4),d2
+	lsr.l	#1,d2			| u, v there and then in the middle of
+	move.w	d4,d3			| the texel that is there
+	lsr.w	#3,d3
+	and.w	#0x1c,d3
+	add.l	CORR(sp,d3.w),d2
+	asr.w	#6,d4			| (how many texels from the first?)
+	and.w	d6,d4
+	move.w	d0,d3
+	add.w	d3,d3
+	add.w	d3,d3
+	sub.w	d4,d3
+	move.w	d2,d4
+	swap	d2
+	lsr.w	#8,d2
+	move.b	d2,d4
+	and.w	#0x7ffc,d4
+	sub.w	-2(a2,d3.w),d4
+	lea	0(a6,d4.w),a0
 	addq.l	#6,a3
 	addq.l	#6,a4
 	tst.w	d0
@@ -266,21 +316,21 @@ cube_face:
 	lsr.w	#1,d2
 	rts
 
-	| are they too far from the ones in the code (more than a texel or 1.5
-	| rows at the end of the row)?  "higher": yes; d0, d1 = DU, DV (8.8)
+	| are they too far from the ones in the code (see
+	| TOLU, TOLV)?  "higher": yes; d0, d1 = DU, DV (8.8)
 .Lfar:	move.w	4+DU(sp),d0
 	sub.w	4+ODU(sp),d0
 	bpl.s	1f
 	neg.w	d0
 1:	mulu	4+W(sp),d0
-	cmp.l	#1024,d0
+	cmp.l	#TOLU,d0
 	bhi.s	3f
 	move.w	4+DV(sp),d0
 	sub.w	4+ODV(sp),d0
 	bpl.s	2f
 	neg.w	d0
 2:	mulu	4+W(sp),d0
-	cmp.l	#384,d0
+	cmp.l	#TOLV,d0
 3:	movem.w	4+DU(sp),d0		| (does not touch the flags)
 	movem.w	4+DV(sp),d1
 	rts

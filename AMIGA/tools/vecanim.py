@@ -1,16 +1,22 @@
 """
-Vector animations: planar maps (planarmap.py) to a compact stream that the
-Amiga plays with blitter lines and one blitter fill per frame.
+Vector animations: the outlines of every picture (planarmap.py) as a compact
+stream, which the Amiga plays with blitter lines and one blitter fill per
+picture (src/common/vecplay.c).
 
-  colours   the original's shades become up to 2^planes - 1 colours per frame
-            (0 = black, nothing there), which change as little as possible
-  edges     an edge toggles the bitplanes in which the colours on its two
-            sides differ; codes are chosen so that this is few planes
-  points    are followed from key frame to key frame, only their changes are
-            stored; key frames are where straight lines between them do not do
+  faces     small ones join a neighbour, without coming and going
+  colours   a polygon keeps its colour register for as long as it is seen;
+            the register's colour follows the true one
+  codes     which number a register has decides how many planes an edge is
+            drawn in and how much of a plane is filled (veccode.c)
+  points    are followed from picture to picture
+  times     a picture every so many screen refreshes, as a plain A500 can do
+  bits      Huffman codes for all that changes
 """
-import random
+import collections
+import heapq
 import numpy as np
+
+W, H = 320, 150
 
 
 def off(c, a):
@@ -26,210 +32,254 @@ def amiga(c):
                key=lambda a: off(c, a))
 
 
-class Colours:
-    """Which colour each original shade is shown in, key frame by key frame:
-    at most n (and black) at a time, close to the original's, and above all
-    the same from one key frame to the next, for every polygon.
-    areas: per key frame {shade: pixels}; moves: per key frame {(shade, shade
-    in the next one): pixels} of the polygons that are in both."""
+class Tracks:
+    """Which polygons share a colour register.  A track is one register for as
+    long as the same polygons use it; at most n at a time.
+    area: per picture {polygon: pixels}; colour(polygon, picture): rgb;
+    beside: per picture {polygon: polygons it touches}
+    of: per picture {polygon: track}; span: first, last picture of a track;
+    true: its colours."""
 
-    def __init__(self, areas, moves, rgb, n, keep=0.6, power=0.75, vivid=0.0, rounds=8):
-        from scipy.optimize import linear_sum_assignment
-        import itertools
-        C = np.array(rgb, float)
-        lv = np.arange(16) * 17.0
-        self.show = [None] * len(areas)
+    def __init__(self, area, colour, n, beside, tol=9.0, split=13.0, wide=1.0, small=300, look=12):
+        T = len(area)
+        self.of, self.span, self.true = [], [], {}
+        members = {}
+        light = np.array([.3, .59, .11])
 
-        def wrong(d):
-            r, g, b = d[..., 0], d[..., 1], d[..., 2]
-            return 4 * (0.3 * r + 0.59 * g + 0.11 * b) ** 2 + 2 * (r - g) ** 2 + (b - g) ** 2 + (r - b) ** 2
+        def dist(a, b):
+            d = a - b
+            return float((light @ d) ** 2 * 3 + (d * d).mean()) ** .5 / 2
 
-        def change(d):
-            """a shade that moves without a reason: any change is seen"""
-            w = wrong(d)
-            return w + 150 * (w > 60)
-        corner = {}
-        for c in set(c for a in areas for c in a):
-            q = [sorted(set((min(15, int(v // 17)), min(15, int(v // 17) + 1)))) for v in rgb[c]]
-            corner[c] = [k for k in itertools.product(*q)]
-        W = [{c: a ** power * (1 + vivid * (max(rgb[c]) - min(rgb[c]) if rgb[c][0] > rgb[c][2] else 0) / 64)
-              for c, a in q.items()} for q in areas]
+        def mean(ms, u):
+            w = c = 0
+            for m in ms:
+                if m in area[u]:
+                    a = area[u][m] + 1
+                    w += a
+                    c = c + a * colour(m, u)
+            return c / w if w else None
 
-        def solve(t, nxt):
-            sh = sorted(areas[t])
-            if not sh:
-                return {}
-            cand = set(k for c in sh for k in corner[c])
-            for u in (t - 1, t + 1):
-                if 0 <= u < len(areas) and self.show[u]:
-                    cand |= set(self.show[u].values())
-            # means of near shades, for those that must share
-            for c in sh:
-                for d in sh:
-                    if c < d and np.abs(C[c] - C[d]).max() < 60:
-                        w = W[t][c] / (W[t][c] + W[t][d])
-                        cand.add(amiga(C[c] * w + C[d] * (1 - w)))
-            cand.discard((0, 0, 0))
-            cand = [(0, 0, 0)] + sorted(cand)
-            K = np.array(cand) * 17.0
-            S = C[sh]
-            cost = wrong(K[None] - S[:, None]) * np.array([W[t][c] for c in sh])[:, None]
-            at = {c: i for i, c in enumerate(sh)}
-            if t and self.show[t - 1]:
-                for (c, d), a in moves[t - 1].items():
-                    if d in at and c in self.show[t - 1]:
-                        was = np.array(self.show[t - 1][c]) * 17.0
-                        cost[at[d]] += keep * a ** power * change((K - was) - (C[d] - C[c]))
-            if nxt and t + 1 < len(areas) and self.show[t + 1]:
-                for (c, d), a in moves[t].items():
-                    if c in at and d in self.show[t + 1]:
-                        will = np.array(self.show[t + 1][d]) * 17.0
-                        cost[at[c]] += keep * a ** power * change((will - K) - (C[d] - C[c]))
-            # n of the candidates: one more at a time, then exchanges
-            sel = [0]
-            cur = cost[:, 0].copy()
-            while len(sel) <= n:
-                gain = np.maximum(0, cur[:, None] - cost).sum(0)
-                k = int(gain.argmax())
-                if gain[k] <= 1e-9:
-                    break
-                sel.append(k)
-                cur = np.minimum(cur, cost[:, k])
-            for _ in range(30):
-                best = None
-                q = cost[:, sel]
-                o = np.sort(q, 1)
-                first = q.argmin(1)
-                second = o[:, 1] if len(sel) > 1 else o[:, 0] + 1e9
-                now = o[:, 0]
-                for j in range(1, len(sel)):
-                    base = np.where(first == j, second, now)
-                    tot = np.minimum(base[:, None], cost).sum(0)
-                    k = int(tot.argmin())
-                    if tot[k] < now.sum() - 1e-6 and (best is None or tot[k] < best[0]):
-                        best = (tot[k], j, k)
-                if not best:
-                    break
-                sel[best[1]] = best[2]
-            pick = np.array(sel)[cost[:, sel].argmin(1)]
-            return {c: cand[pick[i]] for i, c in enumerate(sh)}
-        for t in range(len(areas)):
-            self.show[t] = solve(t, False)
-        for r in range(rounds):
-            changed = 0
-            for t in (range(len(areas) - 1, -1, -1) if r % 2 == 0 else range(len(areas))):
-                q = solve(t, True)
-                changed += q != self.show[t]
-                self.show[t] = q
-            if not changed:
-                break
-        # colours to slots: they stay, or follow the polygons
-        self.n = n
-        self.assign, self.pal = [], []
-        of, shown = {}, [(0, 0, 0)] * (n + 1)
-        for t, sh in enumerate(self.show):
-            cols = sorted(set(sh.values()) - {(0, 0, 0)})
-            G = np.zeros((len(cols), n + 1))
-            G[:, 0] = -1e9
-            at = {c: i for i, c in enumerate(cols)}
-            for s in range(1, n + 1):
-                if shown[s] in at:
-                    G[at[shown[s]], s] += 0.5
-            if t:
-                for (c, d), a in moves[t - 1].items():
-                    if d in sh and sh[d] in at and self.assign[t - 1].get(c, 0):
-                        G[at[sh[d]], self.assign[t - 1][c]] += a
-            r, q = linear_sum_assignment(-G)
-            slot = {(0, 0, 0): 0}
-            for i, s in zip(r, q):
-                slot[cols[i]] = int(s)
-                shown[int(s)] = cols[i]
-            self.assign.append({c: slot[k] for c, k in sh.items()})
-            self.pal.append(list(shown))
+        def apart(k, ms, t):
+            """how different polygon k gets from the track in the next pictures"""
+            r = 0
+            for u in range(t, min(T, t + look), 3):
+                if k in area[u]:
+                    m = mean(ms, u)
+                    if m is not None:
+                        r = max(r, dist(colour(k, u), m))
+            return r
+
+        def more(px):
+            """small ones may differ more"""
+            return min(wide, max(1.0, (small / (px + 1.0)) ** .5))
+
+        def new(t):
+            self.span.append([t, t])
+            members[len(self.span) - 1] = set()
+            return len(self.span) - 1
+        for t in range(T):
+            vis = area[t]
+            for s in list(members):
+                members[s] &= set(vis)
+                if not members[s]:
+                    del members[s]
+            of = {k: s for s, ms in members.items() for k in ms}
+            # those that no longer fit leave, with all that look the same
+            for s in list(members):
+                if len(members[s]) > 1:
+                    m = mean(members[s], t)
+                    for k in sorted(members[s], key=lambda k: (vis[k], k[0], sorted(k[1]))):
+                        if k in members[s] and len(members[s]) > 1 and dist(colour(k, t), m) > split * more(vis[k]):
+                            g = [q for q in members[s] if dist(colour(q, t), colour(k, t)) < 2]
+                            if len(g) == len(members[s]):
+                                break
+                            for q in g:
+                                members[s].discard(q)
+                                del of[q]
+                            m = mean(members[s], t)
+            for k in sorted((k for k in vis if k not in of), key=lambda k: (-vis[k], k[0], sorted(k[1]))):
+                b = sorted((apart(k, ms, t), s) for s, ms in members.items())
+                f = more(vis[k])
+                nb = [s for d, s in b if f > 1 and d <= tol * f and
+                      any(q[0] == k[0] and q in members[s] for q in beside[t].get(k, ()))]
+                if nb:
+                    s = nb[0]
+                elif b and b[0][0] <= tol:
+                    s = b[0][1]
+                elif len(members) < n:
+                    s = new(t)
+                else:
+                    # none left: the two most alike share one, or this one joins
+                    best = (b[0][0] * min(vis[k], 400) ** .5, None)
+                    ss = list(members)
+                    ms = {s: mean(members[s], t) for s in ss}
+                    ar = {s: sum(vis[m] for m in members[s]) for s in ss}
+                    for i in range(len(ss)):
+                        for j in range(i):
+                            d = dist(ms[ss[i]], ms[ss[j]]) * min(ar[ss[i]], ar[ss[j]], 400) ** .5 * 1.5
+                            if d < best[0]:
+                                best = (d, (ss[i], ss[j]) if ar[ss[i]] < ar[ss[j]] else (ss[j], ss[i]))
+                    if best[1] is None:
+                        s = b[0][1]
+                    else:
+                        i, j = best[1]
+                        members[j] |= members[i]
+                        for q in members[i]:
+                            of[q] = j
+                        del members[i]
+                        s = new(t)
+                members[s].add(k)
+                of[k] = s
+            for s, ms in members.items():
+                self.span[s][1] = t
+                self.true.setdefault(s, []).append(mean(ms, t))
+            self.of.append(dict(of))
 
 
-def areas_moves(frames, w, h):
-    """frames: polygons as from planarmap.load -> for Colours: what is seen of
-    each shade and how the shades of polygons go on in the next frame"""
-    from PIL import Image, ImageDraw
-    seen = []
-    for q in frames:
-        im = Image.new('I', (w, h), 0)
-        d = ImageDraw.Draw(im)
-        for i, (c, p, ids) in enumerate(q):
-            if len(p) > 2:
-                d.polygon([tuple(v) for v in p], fill=i + 1)
-        n = np.bincount(np.asarray(im).ravel(), minlength=len(q) + 1)
-        o = {}
-        for i, (c, p, ids) in enumerate(q):
-            if n[i + 1]:
-                k = (ids[0][0], frozenset(z for v in ids for z in v[1:] if z >= 0))
-                a = o.get(k, (c, 0))
-                o[k] = (c, a[1] + int(n[i + 1]))
-        seen.append(o)
-    areas, moves = [], []
-    for t, o in enumerate(seen):
-        a = {}
-        for c, n in o.values():
-            a[c] = a.get(c, 0) + n
-        areas.append(a)
-        m = {}
-        if t + 1 < len(seen):
-            for k, (c, n) in o.items():
-                if k in seen[t + 1]:
-                    d, n2 = seen[t + 1][k]
-                    m[(c, d)] = m.get((c, d), 0) + min(n, n2)
-        moves.append(m)
-    return areas, moves
+def lab(c):
+    """colours (0..255) as the eye measures them (CIELAB)"""
+    c = np.asarray(c, float) / 255
+    c = np.where(c > .04045, ((c + .055) / 1.055) ** 2.4, c / 12.92)
+    x = c @ np.array([[.4124, .2126, .0193], [.3576, .7152, .1192], [.1805, .0722, .9505]]) / np.array([.9505, 1, 1.089])
+    f = np.where(x > .008856, np.cbrt(x), 7.787 * x + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def slot_edges(m, assign):
-    """{((x, y), (x, y)): (slot, slot)} without edges inside one colour"""
-    faces, ed = m[:2]
-    sl = [assign.get(c, 0) if c >= 0 else 0 for c, a in faces]
+def steady(path, change=200.0, light=3.0, hue=1.0):
+    """The 12 bit colours of a track: close to the true ones (brightness above
+    all, then the tint), with few changes, and rather in steps of brightness
+    than from one tint to another and back"""
+    c = set()
+    for p in path:
+        lo = [min(14, int(v // 17)) for v in p]
+        c |= set((lo[0] + r, lo[1] + g, lo[2] + b) for r in (0, 1) for g in (0, 1) for b in (0, 1))
+    c = sorted(c)
+    K, L = lab(np.array(c) * 17.0), lab(path)
+    e = ((K[None] - L[:, None]) ** 2 * np.array([light, 1, 1])).sum(2)
+    M = change * (1 - np.eye(len(c))) + hue * ((K[None] - K[:, None]) ** 2)[..., 1:].sum(2)
+    cost, back = e[0].copy(), []
+    for t in range(1, len(L)):
+        q = cost[:, None] + M
+        w = q.argmin(0)
+        back.append(w)
+        cost = q[w, np.arange(len(c))] + e[t]
+    k = int(cost.argmin())
+    o = [k]
+    for w in reversed(back):
+        k = int(w[k])
+        o.append(k)
+    return [c[k] for k in reversed(o)]
+
+
+def wanted(maps, ids, come, go, moment=3, tiny=30):
+    """Which faces are shown, per picture: they come when they have come[0]
+    pixels and are not thinner than come[1] (area / perimeter), and stay until
+    they are below go; what shows up only for a moment stays away.
+    ids: per picture the names of its polygons"""
+    def ok(f, l):
+        return f[1] >= l[0] and f[1] >= l[1] * f[2]
+
+    def sweep(order):
+        res, last = {}, {}
+        for t in order:
+            fc = maps[t][0]
+            r = [ok(f, go) if f[0] < 0 else ok(f, come) or (ok(f, go) and abs(last.get(ids[t][f[0]], -9) - t) <= 2)
+                 for f in fc]
+            for f, g in zip(fc, r):
+                if g and f[0] >= 0:
+                    last[ids[t][f[0]]] = t
+            res[t] = r
+        return res
+    a, b = sweep(range(len(maps))), sweep(range(len(maps) - 1, -1, -1))
+    w = [[x or y for x, y in zip(a[t], b[t])] for t in range(len(maps))]
+    seen = collections.defaultdict(dict)
+    for t in range(len(maps)):
+        for f, g in zip(maps[t][0], w[t]):
+            if g and f[0] >= 0:
+                q = seen[ids[t][f[0]]]
+                q[t] = q.get(t, 0) + f[1]
+    for k, d in seen.items():
+        ts = sorted(d)
+        run = [ts[0]]
+        for t in ts[1:] + [10 ** 9]:
+            if t - run[-1] > 1:
+                if len(run) < moment and max(d[u] for u in run) < tiny:
+                    for u in run:
+                        for i, f in enumerate(maps[u][0]):
+                            if f[0] >= 0 and ids[u][f[0]] == k:
+                                w[u][i] = False
+                run = []
+            run.append(t)
+    return w
+
+
+def outlines(m, want, track):
+    """{((x, y), (x, y)): (track, track)}, -1 = nothing there; faces that are
+    not wanted join the neighbour they share the most with"""
+    fc, ed = [list(f) for f in m[0]], {k: list(v) for k, v in m[1].items()}
+    by = collections.defaultdict(set)
+    for k, v in ed.items():
+        for q in v:
+            if q is not None:
+                by[q].add(k)
+    for i in sorted((i for i in range(len(fc)) if not want[i]), key=lambda i: fc[i][1]):
+        share = {}
+        for k in sorted(by[i]):
+            v = ed[k]
+            o = v[0] if v[1] == i else v[1]
+            if o is not None and o != i:
+                a, b = k
+                share[o] = share.get(o, 0) + ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** .5
+        if not share:
+            continue
+        # (small things must not dissolve into nothing)
+        o = max(share, key=lambda q: share[q] * (.02 if fc[q][0] < 0 and fc[i][0] >= 0 else 1))
+        fc[i][0] = fc[o][0]
+        for k in by[i]:
+            ed[k] = [o if q == i else q for q in ed[k]]
+        by[o] |= by[i]
+        fc[o][1] += fc[i][1]
+
+    def s(q):
+        return -1 if q is None or fc[q][0] < 0 else track[fc[q][0]]
     out = {}
     for k, (a, b) in ed.items():
-        a = 0 if a is None else sl[a]
-        b = 0 if b is None else sl[b]
+        a, b = s(a), s(b)
         if a != b:
             out[k] = (min(a, b), max(a, b))
     return out
 
 
-def choose_codes(all_edges, n, planes, rounds=60000, seed=1):
-    """slot -> bit pattern, so that long edges change few planes"""
-    W = np.zeros((n + 1, n + 1))
-    for ed in all_edges:
-        for ((x0, y0), (x1, y1)), (a, b) in ed.items():
+def codes(span, maps, planes, exe, every=2, rounds=1000000):
+    """a number per track, so that the blitter has the least to do"""
+    import subprocess
+    used = set(s for m in maps for v in m.values() for s in v if s >= 0)
+    ids = [i for i in range(len(span)) if i in used]
+    num = {s: i for i, s in enumerate(ids)}
+    pics = range(0, len(maps), every)
+    o = ['%d %d %d' % (len(ids), planes, len(pics))]
+    for s in ids:
+        o.append('%d %d' % (-(-span[s][0] // every), span[s][1] // every))
+    for t in pics:
+        bx, pr = {}, collections.Counter()
+        for ((x0, y0), (x1, y1)), (a, b) in maps[t].items():
+            r = (min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
+            for s in (a, b):
+                if s >= 0:
+                    q = bx.get(s, r)
+                    bx[s] = (min(q[0], r[0]), max(q[1], r[1]), min(q[2], r[2]), max(q[3], r[3]))
             if y0 != y1 and (x0 or x1):
-                v = 30 + max(abs(x0 - x1), abs(y0 - y1))
-                W[a, b] += v
-                W[b, a] += v
-    size = 1 << planes
-    ham = np.array([[bin(i ^ j).count('1') for j in range(size)] for i in range(size)])
-    code = list(range(n + 1)) + list(range(n + 1, size))
-    rnd = random.Random(seed)
-    idx = np.arange(n + 1)
-    T = float(W.sum()) / 200
-    best, cur = None, float((W * ham[np.ix_(code[:n + 1], code[:n + 1])]).sum()) / 2
-    for r in range(rounds):
-        i, j = rnd.randrange(1, n + 1), rnd.randrange(1, size)
-        if i == j:
-            continue
-        d = 0.0
-        ci, cj = code[i], code[j]
-        cc = np.array(code[:n + 1])
-        others = (idx != i) & (idx != j)
-        d += (W[i][others] * (ham[cj][cc[others]] - ham[ci][cc[others]])).sum()
-        if j <= n:
-            d += (W[j][others] * (ham[ci][cc[others]] - ham[cj][cc[others]])).sum()
-        if d <= 0 or rnd.random() < np.exp(-d / max(T, 1e-9)):
-            code[i], code[j] = cj, ci
-            cur += d
-            if best is None or cur < best[0]:
-                best = (cur, list(code[:n + 1]))
-        T *= 0.9999
-    return best[1] if best else code[:n + 1]
+                pr[(a, b)] += 55 + 4 * max(abs(x0 - x1), abs(y0 - y1))
+        o.append(' '.join([str(len(bx))] + ['%d %d %d %d %d' % (num[s], r[0] >> 4, max(r[1] - 1, 0) >> 4, r[2], r[3])
+                                            for s, r in bx.items()]))
+        o.append(' '.join([str(len(pr))] + ['%d %d %d' % (num.get(a, -1), num.get(b, -1), w) for (a, b), w in pr.items()]))
+    r = subprocess.run([exe, str(rounds)], input='\n'.join(o), capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit('veccode: ' + r.stderr)
+    print(r.stderr.strip())
+    code = {-1: 0}
+    code.update((s, int(c)) for s, c in zip(ids, r.stdout.split()))
+    return code
 
 
 def merge_straight(ed, known=(), tol=1.0, keep=0.35):
@@ -281,11 +331,6 @@ def merge_straight(ed, known=(), tol=1.0, keep=0.35):
             at[a].add(b)
             at[b].add(a)
             done |= {p, a, b}
-
-
-def drawn(ed):
-    """without the edges that need no line: horizontal, on the left border"""
-    return {k: m for k, m in ed.items() if k[0][1] != k[1][1] and (k[0][0] or k[1][0])}
 
 
 def same(a, b):
@@ -383,53 +428,122 @@ def track(frames, limit=120, time=None):
     return out
 
 
-def targets(T, k, w, h):
-    """Where the points of key frame k are heading: their place in the next
-    one, or straight on for those that end here."""
-    pos, ed, dead = T[k]
-    npos, ned, ndead = T[k + 1] if k + 1 < len(T) else (pos, ed, [])
-    before = T[k - 1][0] if k else {}
-    v = {}
-    for s, p in pos.items():
-        if s in npos and s not in ndead:
-            v[s] = (npos[s][0] - p[0], npos[s][1] - p[1])
-    nb = {}
-    for a, b in ed:
-        nb.setdefault(a, []).append(b)
-        nb.setdefault(b, []).append(a)
-    tgt = {}
-    for s, p in pos.items():
-        if s in v:
-            tgt[s] = npos[s]
-            continue
-        if s in before and s not in dead:
-            d = (p[0] - before[s][0], p[1] - before[s][1])
-        else:
-            m = [v[q] for q in nb.get(s, []) if q in v]
-            d = tuple(int(round(sum(x[i] for x in m) / len(m))) for i in (0, 1)) if m else (0, 0)
-        x, y = p[0] + d[0], p[1] + d[1]
-        # what is on the border stays there
-        x = p[0] if p[0] in (0, w) else min(w, max(0, x))
-        y = p[1] if p[1] in (0, h) else min(h, max(0, y))
-        tgt[s] = (x, y)
-    return tgt
-
-
-def needed(pos, tgt, a, b):
-    """does the edge ever need a line?  (not if it is level or on the left border)"""
-    return not ((pos[a][1] == pos[b][1] and tgt[a][1] == tgt[b][1]) or
-                (pos[a][0] == pos[b][0] == tgt[a][0] == tgt[b][0] == 0))
-
-
-def shade_edges(m):
-    """like slot_edges, for the shades themselves (XOR of both sides)"""
-    f = [max(0, c) for c, a in m[0]]
-    out = {}
-    for k, (a, b) in m[1].items():
-        x = (0 if a is None else f[a]) ^ (0 if b is None else f[b])
-        if x:
-            out[k] = x
+def finish(T, gap=6):
+    """Leaves out edges that need no line (level, or on the left border) and
+    the points only they used, and numbers the points.
+    -> [(points, edges, new points, planes filled up to the left border)]"""
+    runs, done = {}, []
+    for k, (pos, ed, dead) in enumerate(T):
+        gone = set(dead)
+        for q in list(runs):
+            if q[0] in gone or q[1] in gone or ed.get(q[:2]) != q[2]:
+                done.append((q, runs.pop(q)))
+        for (a, b), m in ed.items():
+            if not (pos[a][1] == pos[b][1] or pos[a][0] == pos[b][0] == 0):
+                runs.setdefault((a, b, m), []).append(k)
+            elif (a, b, m) not in runs:
+                runs[(a, b, m)] = []
+    done += runs.items()
+    keep = [{} for _ in T]
+    for (a, b, m), need in done:
+        last = None
+        for k in need:
+            # (not worth ending it for a few pictures)
+            for j in range(last + 1 if last is not None and k - last <= gap else k, k + 1):
+                keep[j][(a, b)] = m
+            last = k
+    out, slot = [], {}
+    for k, (pos, ed, dead) in enumerate(T):
+        use = set(s for q in keep[k] for s in q)
+        for s in [s for s in slot if s in dead or s not in use]:
+            del slot[s]
+        used, new = set(slot.values()), sorted((s for s in use if s not in slot), key=lambda s: pos[s])
+        free, n = [], 0
+        while len(free) < len(new):
+            if n not in used:
+                free.append(n)
+            n += 1
+        # neighbours one after the other
+        order = []
+        while new:
+            p = pos[order[-1]] if order else pos[new[0]]
+            order.append(new.pop(min(range(len(new)), key=lambda i: abs(pos[new[i]][0] - p[0]) + abs(pos[new[i]][1] - p[1]))))
+        slot.update(zip(order, free))
+        fresh = set(free)
+        # the player moves all points up to the last one: when there are too
+        # many gaps, points from the end move there
+        by = {n: s for s, n in slot.items()}
+        gaps = [f for f in range(max(by, default=-1) + 1) if f not in by]
+        if len(gaps) > 4 + len(by) // 8:
+            while gaps and gaps[0] < max(by):
+                n = max(by)
+                s, f = by.pop(n), gaps.pop(0)
+                slot[s] = f
+                by[f] = s
+                fresh.discard(n)
+                fresh.add(f)
+        left = 0
+        for (a, b), m in ed.items():
+            if pos[a][0] == pos[b][0] == 0 and pos[a][1] != pos[b][1]:
+                left |= m
+        # screen points: the dot of an edge is the last pixel left of it
+        out.append(({slot[s]: (max(pos[s][0] - 1, 0), pos[s][1]) for s in use},
+                    {tuple(sorted((slot[a], slot[b]))): m for (a, b), m in keep[k].items()}, fresh, left))
     return out
+
+
+def rects(f, planes):
+    """per plane: first word, words, first row, rows (0 = empty)"""
+    pos, ed, fresh, left = f
+    r = []
+    for p in range(planes):
+        q = [pos[s] for e, m in ed.items() if m >> p & 1 for s in e]
+        if not q:
+            assert not left >> p & 1
+            r.append((0, 0, 0, 0))
+            continue
+        x0 = 0 if left >> p & 1 else min(x for x, y in q) >> 4
+        x1 = max(x for x, y in q) >> 4
+        y0, y1 = min(y for x, y in q), max(y for x, y in q)
+        r.append((x0, x1 - x0 + 1, y0, y1 - y0))
+    return r
+
+
+def boxes(F, planes, change=2500, most=40):
+    """the areas for all pictures: they may be bigger than needed when that
+    saves a change (which is worth so many colour clocks)"""
+    R = [rects(f, planes) for f in F]
+    out = [[None] * planes for _ in F]
+    for p in range(planes):
+        q = [(r[p][0], r[p][0] + r[p][1], r[p][2], r[p][2] + r[p][3]) if r[p][1] else None for r in R]
+        best, back = [0] + [1e18] * len(q), [0] * (len(q) + 1)
+        for i in range(len(q)):
+            u, need = None, 0
+            for j in range(i, min(len(q), i + most)):
+                if q[j]:
+                    need += (q[j][1] - q[j][0]) * (q[j][3] - q[j][2])
+                    u = q[j] if u is None else (min(u[0], q[j][0]), max(u[1], q[j][1]), min(u[2], q[j][2]), max(u[3], q[j][3]))
+                area = (u[1] - u[0]) * (u[3] - u[2]) if u else 0
+                c = best[i] + change + 5 * (area * (j + 1 - i) - need)
+                if c < best[j + 1]:
+                    best[j + 1], back[j + 1] = c, (i, u)
+        j = len(q)
+        while j:
+            i, u = back[j]
+            for k in range(i, j):
+                out[k][p] = (u[0], u[1] - u[0], u[2], u[3] - u[2]) if u else (0, 0, 0, 0)
+            j = i
+    return out
+
+
+def cost(f, planes):
+    """how long a picture takes a plain A500 (estimate, colour clocks)"""
+    pos, ed, fresh, left = f
+    c = 0
+    for (a, b), m in ed.items():
+        if pos[a][1] != pos[b][1] and (pos[a][0] or pos[b][0]):
+            c += 50 + bin(m).count('1') * (55 + 4 * max(abs(pos[a][0] - pos[b][0]), abs(pos[a][1] - pos[b][1])))
+    return c + 5 * sum(r[1] * r[3] for r in rects(f, planes))
 
 
 def draw_shades(polys, w, h):
@@ -442,316 +556,339 @@ def draw_shades(polys, w, h):
     return np.asarray(im)
 
 
-def draw_moved(pos, tgt, ed, part, w, h):
-    """what the player shows: the points part of their way on, one dot per
-    row of an edge, filled from the right"""
-    b = np.zeros((h + 1, w), np.uint8)
-    P = {q: (int(max(0, p[0] - 1) + (tgt[q][0] - p[0]) * part + .5), int(p[1] + (tgt[q][1] - p[1]) * part + .5))
-         for q, p in pos.items()}
+def draw_lines(f):
+    """what the player shows: one dot per row of an edge, filled from the right"""
+    pos, ed = f[:2]
+    b = np.zeros((H + 1, W), np.uint8)
     for (i, j), m in ed.items():
-        (x0, y0), (x1, y1) = P[i], P[j]
-        if y0 == y1 or (x0 <= 0 and x1 <= 0):
-            continue
+        (x0, y0), (x1, y1) = pos[i], pos[j]
         if y0 > y1:
             x0, y0, x1, y1 = x1, y1, x0, y0
         dy, dx, a = y1 - y0, x1 - x0, abs(x1 - x0)
-        r = np.arange(dy)
-        k = (2 * a * r + dy) // (2 * dy) if dy > a else -((-r * a) // dy)
-        np.bitwise_xor.at(b, (y0 + r, np.clip(x0 + (k if dx >= 0 else -k), 0, w - 1)), m)
-    return np.bitwise_xor.accumulate(b[:h, ::-1], axis=1)[:, ::-1]
+        if dy:
+            r = np.arange(dy)
+            k = (2 * a * r + dy) // (2 * dy) if dy > a else -((-r * a) // dy)
+            np.bitwise_xor.at(b, (y0 + r, x0 + (k if dx >= 0 else -k)), m)
+    return np.bitwise_xor.accumulate(b[:H, ::-1], axis=1)[:, ::-1]
 
 
-DURATIONS = (1, 2, 3, 4, 5, 6, 8)          # fields from one key frame to the next
-_plan = {}
+# ------------------------------------------------------------------ bits
+def lengths(c, limit=8):
+    """{symbol: count} -> {symbol: length of its code} (package-merge)"""
+    leaf = sorted(((n, (k,)) for k, n in c.items()), key=lambda x: (x[0], repr(x[1])))
+    p = []
+    for _ in range(limit):
+        p = [(p[i][0] + p[i + 1][0], p[i][1] + p[i + 1][1]) for i in range(0, len(p) - 1, 2)]
+        p = list(heapq.merge(leaf, p, key=lambda x: x[0]))
+    L = collections.Counter()
+    for n, ks in p[:2 * len(leaf) - 2]:
+        L.update(ks)
+    return dict(L)
 
 
-def bad(e):
-    """how bad e % wrong pixels are in one field: rather everywhere a few"""
-    return e + e * e / 6
+class Alphabet:
+    """Symbols with codes of up to 8 bits; the rare ones are ESC and raw bits"""
+
+    def __init__(self, raw, most):
+        self.raw, self.most, self.count = raw, most, collections.Counter()
+
+    def build(self):
+        n = sum(self.count.values())
+        by = [k for k, v in self.count.most_common(230) if v > max(1, n / 3000) or not self.raw]
+        by = [k for k in by if k != 'far' and not (isinstance(k, int) and k > self.most)]
+        best = None
+        for m in sorted((set(range(1, len(by) + 1, max(1, len(by) // 16))) if self.raw else set()) | {len(by)}):
+            c = {k: self.count[k] for k in by[:m]}
+            esc = n - sum(c.values())
+            c['ESC'] = max(1, esc)
+            L = lengths(c)
+            b = sum(L[k] * v for k, v in c.items()) + esc * self.raw
+            if best is None or b < best[0]:
+                best = (b, L)
+        self.bits, L = best
+        # the table: 256 entries, by the next 8 bits
+        self.code, self.table, at = {}, [], 0
+        for k in sorted(L, key=lambda k: (L[k], repr(k))):
+            self.code[k] = (at >> (8 - L[k]), L[k])
+            self.table += [k] * (1 << (8 - L[k]))
+            at += 1 << (8 - L[k])
+        assert at == 256
 
 
-def _stretches(a):
-    """how wrong the picture is in the stretches that start at a"""
-    frames, maps, ed, rgb, w, h = (_plan[k] for k in ('frames', 'maps', 'ed', 'rgb', 'w', 'h'))
+def chains(new, acc):
+    """New edges {(a, b): planes} as chains [(start, [(planes, next), ...])].
+    acc: which planes the edges a point has already have in common; all edges
+    around a point cancel out, so the last one's planes ('D') are known"""
+    adj = collections.defaultdict(dict)
+    for (a, b), m in new.items():
+        adj[a][b] = adj[b][a] = m
     out = []
-    for D in DURATIONS:
-        if a + D >= len(frames):
-            out.append(1e12)
-            continue
-        T = track([(ed[a], maps[a][2]), (ed[a + D], maps[a + D][2])], time=[a, a + D])
-        tgt = targets(T, 0, w, h)
-        e = 0
-        for j in range(D):
-            d = np.abs(rgb[draw_moved(T[0][0], tgt, T[0][1], j / D, w, h)] - rgb[draw_shades(frames[a + j], w, h)]).max(2)
-            e += bad(np.minimum(1, d / 48).mean() * 100)
-        out.append(e)
-    return out
+    while True:
+        l = [p for p in adj if adj[p]]
+        if not l:
+            return out
+        odd = [p for p in l if len(adj[p]) & 1]
+        s = p = min(odd or l, key=lambda p: (not (len(adj[p]) == 1 and acc[p] in adj[p].values()), len(adj[p]), p))
+        tr = []
+        while adj[p]:
+            u, _, q, m = min((acc[p] != m, len(adj[q]) & 1 == 0, q, m) for q, m in adj[p].items())
+            tr.append((m if u else 'D', q))
+            del adj[p][q], adj[q][p]
+            acc[p] ^= m
+            acc[q] ^= m
+            p = q
+        out.append((s, tr))
 
 
-def plan(frames, maps, rgb, w, h, price):
-    """The key frames (field numbers) that make the picture least wrong, when
-    each of them costs price (see bad)"""
-    from multiprocessing import Pool
-    _plan.update(frames=frames, maps=maps, ed=[shade_edges(m) for m in maps], w=w, h=h,
-                 rgb=np.array(rgb, int))
-    with Pool() as p:                   # (has a copy of _plan)
-        cost = np.array(p.map(_stretches, range(len(frames)), chunksize=16))
-    n = len(frames) - 1
-    best, prev = [0] + [1e18] * n, [0] * (n + 1)
-    for a in range(n):
-        for D, c in zip(DURATIONS, cost[a]):
-            if a + D <= n and best[a] + c + price < best[a + D]:
-                best[a + D], prev[a + D] = best[a] + c + price, a
-    k = [n]
-    while k[-1]:
-        k.append(prev[k[-1]])
-    k.reverse()
-    print('%d fields, %d key frames, badness %.2f' % (n + 1, len(k), (best[n] - price * (len(k) - 1)) / n))
-    return k
+# bits of a rare value, most a table entry can hold
+ALPHABETS = (('move', 16, 0), ('gap', 9, 255), ('slot', 9, 255), ('dx', 9, 127), ('dy', 9, 127), ('mask', 0, 255), ('point', 9, 511))
+NONE = 0x80000000               # way of a new point
 
 
-def finish(T, w, h):
-    """Adds the targets, drops edges that need no line and the points only
-    they used, and gives the points their final slots.
-    -> [(pos, target, edges, dead, open planes)]"""
-    out = []
-    keep = []
-    for k in range(len(T)):
-        pos, ed, dead = T[k]
-        tgt = targets(T, k, w, h)
-        e = {q: m for q, m in ed.items() if needed(pos, tgt, *q)}
-        op = 0                          # planes filled up to the left border
-        for q, m in ed.items():
-            if q not in e and pos[q[0]][1] != pos[q[1]][1]:
-                op |= m
-        keep.append((pos, tgt, e, set(dead), op, set(s for q in e for s in q)))
-    # a point lives from its first to its last use without a gap
-    slot = {}                           # tracked slot -> final slot
-    for k, (pos, tgt, e, dead, op, use) in enumerate(keep):
-        ended = [s for s in slot if s in dead or s not in use]
-        dd = sorted(slot[s] for s in ended)
-        for s in ended:
-            del slot[s]
-        used = set(slot.values())
-        n = 0
-        for s in sorted((s for s in use if s not in slot), key=lambda s: pos[s]):
-            while n in used:
-                n += 1
-            slot[s] = n
-            used.add(n)
-        # the player moves all points up to the last one in use: when there
-        # are too many gaps, points from the end move there
-        free = sorted(set(range(max(used, default=-1) + 1)) - used)
-        if len(free) > 4 + len(used) // 16:
-            by = {n: s for s, n in slot.items()}
-            while free and free[0] < max(by):
-                n = max(by)
-                s = by.pop(n)
-                dd = sorted(set(dd) | {n})
-                slot[s] = free.pop(0)
-                by[slot[s]] = s
-                free = [f for f in free if f < max(by)]
-        # screen points: the dot of an edge is the last pixel left of it
-        f = lambda p: (max(p[0] - 1, 0), p[1])
-        out.append(({slot[s]: f(pos[s]) for s in use}, {slot[s]: f(tgt[s]) for s in use},
-                    {tuple(sorted((slot[a], slot[b]))): m for (a, b), m in e.items()}, dd, op))
-    # the target of a point that lives on is its next place
-    for k in range(len(out) - 1):
-        npos, ndead = out[k + 1][0], out[k + 1][3]
-        for s, p in out[k][1].items():
-            assert s not in npos or s in ndead or npos[s] == p, (k, s, p, npos[s])
-    return out
+def encode(F, pal, planes, time):
+    """-> bytes per picture, bits as 16 bit words, tables; see vecplay.c"""
+    A = {k: Alphabet(r, m) for k, r, m in ALPHABETS}
+    ops, head = [], bytearray()
 
-
-def rects(pos, tgt, ed, op, planes):
-    """per plane: first word, words, first row, rows (0 = empty)"""
-    r = []
-    for p in range(planes):
-        q = [z[s] for (a, b), m in ed.items() if m >> p & 1 for s in (a, b) for z in (pos, tgt)]
-        if not q:
-            assert not op >> p & 1
-            r.append((0, 0, 0, 0))
-            continue
-        x0 = 0 if op >> p & 1 else min(x for x, y in q) >> 4
-        x1 = max(x for x, y in q) >> 4
-        y0, y1 = min(y for x, y in q), max(y for x, y in q)
-        r.append((x0, x1 - x0 + 1, y0, y1 - y0))
-    return r
-
-
-def cost(f, planes):
-    """blitter time of a picture (estimate, colour clocks)"""
-    pos, tgt, ed, dead, op = f
-    n = lines = px = 0
-    for (a, b), m in ed.items():
-        k = bin(m).count('1')
-        lines += k
-        px += k * max(abs(pos[a][0] - pos[b][0]), abs(pos[a][1] - pos[b][1]))
-    return 5 * sum(r[1] * r[3] for r in rects(pos, tgt, ed, op, planes)) + 4 * px + 55 * lines + 50 * len(ed)
-
-
-def pace(F, planes, budget, run=8):
-    """per key frame the screen refreshes a picture may take on a plain
-    A500, without changing all the time"""
-    c = [cost(f, planes) for f in F]
-    s = [1 if x < budget else 2 for x in c]
-    i = 0
-    while i < len(s):
-        j = i
-        while j < len(s) and s[j] == s[i]:
-            j += 1
-        if s[i] == 1 and j - i < run:
-            s[i:j] = [2] * (j - i)
-        i = j
-    return s
-
-
-def encode(F, pal, code, planes, step, time):
-    """-> byte streams: palette, edges, points, moves; statistics.  See
-    src/common/vecplay.c for the format."""
-    S = [bytearray() for _ in range(4)]
+    def put(k, s, raw=None):
+        A[k].count[s] += 1
+        ops.append((k, s, raw))
     edges = []                          # in the player's order
-    d = {}
-    shown = [0] * len(pal[0])
-    st = [0] * 4
-    before = 0                          # how long the last key frame lasted
-
-    def way(v, q, anew=False):
-        a, b = v[0] - q[0], v[1] - q[1]
-        if not (anew and (a, b) == (0, 0) and v != (0, 0)) and -8 <= a <= 7 and -8 <= b <= 7 and (a, b) != (-8, -8):
-            st[0] += 1
-            return bytes(((a & 15) << 4 | b & 15,))
-        assert -128 <= v[0] <= 127 and -128 <= v[1] <= 127, v
-        st[1] += 1
-        return bytes((0x88, v[0] + 128, v[1] + 128))
-    for k, (pos, tgt, ed, dead, op) in enumerate(F):
-        c = [(code[s], c) for s, c in enumerate(pal[k]) if s and shown[s] != c]
-        shown = list(pal[k])
+    P, V = {}, {}                       # points and their ways as the player has them
+    n = 0
+    shown, box, area = {}, [None] * planes, boxes(F, planes)
+    for k, f in enumerate(F):
+        pos, ed, fresh, left = f
+        # head: time to the next picture, colours, areas
         dur = time[k + 1] - time[k] if k + 1 < len(F) else 1
-        assert dur <= 8 and step[k] <= 2
-        S[0].append(len(c) << 4 | (dur - 1) << 1 | step[k] - 1)
-        for q, (r, g, b) in c:
-            S[0] += bytes((q << 4 | r, g << 4 | b))
-        for r in rects(pos, tgt, ed, op, planes):
-            S[0] += bytes(r)
-        gone = set(dead)
+        col = [(s, c) for s, c in sorted(pal[k].items()) if shown.get(s) != c]
+        shown.update(col)
+        r = area[k]
+        new = [p for p in range(planes) if r[p] != box[p]]
+        box = r
+        assert 1 <= dur <= 4 and len(col) < 64
+        head += bytes(((dur - 1) << 6 | len(col), sum(1 << p for p in new)))
+        for p in new:
+            head += bytes(r[p])
+        for s, (r_, g, b) in col:
+            head += bytes((s, r_, g << 4 | b))
+        # points move on
+        n_new = max(pos, default=-1) + 1
+        ops.append(('raw', n_new, 9))
+        way = {s: (pos[s][0] - P[s][0], pos[s][1] - P[s][1]) for s in pos if s < n and s not in fresh}
+        if n:
+            d = [(way[s][0] - V[s][0], way[s][1] - V[s][1]) for s in way if V[s] is not None]
+            g = tuple(min(127, max(-127, sorted(x[i] for x in d)[len(d) // 2])) for i in (0, 1)) if d else (0, 0)
+            put('move', g, (g[0] & 255) << 8 | g[1] & 255)
+            last = (0, 0)
+            for s in range(n):
+                was = V.get(s)
+                # what it is without a change
+                w = last if was is None else (was[0] + g[0], was[1] + g[1])
+                c = (0, 0)
+                if s in way:
+                    c = (way[s][0] - w[0], way[s][1] - w[1])
+                    if max(map(abs, c)) > 127:
+                        fresh.add(s)    # too far: a new point
+                        c = (0, 0)
+                put('move', c, (c[0] & 255) << 8 | c[1] & 255)
+                last = V[s] = (w[0] + c[0], w[1] + c[1])
+                assert (last[0] * 65536 + last[1]) & 0xffffffff != NONE
         # edges that end, from the back: the last one takes the place
-        end = [i for i, (q, m) in enumerate(edges) if q[0] in gone or q[1] in gone or ed.get(q) != m]
-        S[1] += bytes((255, len(end) - 255) if len(end) >= 255 else (len(end),))
+        end = [i for i, (q, m) in enumerate(edges) if q[0] in fresh or q[1] in fresh or ed.get(q) != m]
         at = len(edges)
         for i in reversed(end):
-            while at - i > 255:
-                S[1].append(0)
-                at -= 255
-            S[1].append(at - i)
+            put('gap', at - i, at - i)
             at = i
             z = edges.pop()
             if i < len(edges):
                 edges[i] = z
-        # new edges by mask
+        put('gap', 0)
         have = set(q for q, m in edges)
-        add = sorted((m, q) for q, m in ed.items() if q not in have)
-        i = 0
-        while i < len(add):
-            m = add[i][0]
-            j = i
-            while j < len(add) and add[j][0] == m and j - i < 15:
-                j += 1
-            S[1].append(m << 4 | (j - i))
-            for _, q in add[i:j]:
-                S[1] += bytes(q)
-            i = j
-        S[1].append(0)
-        edges += [(q, m) for m, q in add]
+        add = {q: m for q, m in ed.items() if q not in have}
         # new points
-        n = max(pos, default=-1) + 1
-        assert n <= 255 and len(edges) <= 511, (k, n, len(edges))
-        new = sorted((s for s in pos if s in gone or s not in d), key=lambda s: (pos[s][0] > 255, s))
-        hi = sum(pos[s][0] > 255 for s in new)
-        S[2] += bytes((n, len(new) - hi, hi))
-        v = {s: (tgt[s][0] - pos[s][0], tgt[s][1] - pos[s][1]) for s in pos}
-        q = (0, 0)
-        for s in new:
-            S[2] += bytes((s, pos[s][0] & 255, pos[s][1])) + way(v[s], q)
-            q = v[s]
-        # the way to the next key frame; gaps count as well.  0 leaves the
-        # speed as it was: not when the time to go the same way is another
+        at, x, y = -1, 0, 0
+        for s in sorted(fresh):
+            put('slot', s - at, s - at)
+            put('dx', pos[s][0] - x if abs(pos[s][0] - x) < 128 else 'far', pos[s][0])
+            put('dy', pos[s][1] - y if abs(pos[s][1] - y) < 128 else 'far', pos[s][1])
+            at, (x, y) = s, pos[s]
+            V[s] = None
+        put('slot', 0)
+        P, n = dict(pos), n_new
         for s in range(n):
-            S[3] += bytes((0,)) if s not in pos or s in new else way(v[s], d[s], dur != before)
-        d, before = v, dur
-    return S, st
+            V.setdefault(s, (0, 0))
+        # new edges
+        acc = collections.defaultdict(int)
+        for (a, b), m in edges:
+            acc[a] ^= m
+            acc[b] ^= m
+        for s, tr in chains(add, acc):
+            put('point', s, s)
+            for m, q in tr:
+                put('mask', m)
+                put('point', q, q)
+                e = (min(s, q), max(s, q))
+                edges.append((e, ed[e]))
+                s = q
+            put('mask', 0)
+        put('point', 'END')
+        assert dict(edges) == ed and len(edges) == len(ed) <= 510 and n <= 500
+    # (all kinds of planes have a code: there are no raw bits for them)
+    for m in range(1 << planes):
+        A['mask'].count[m] += 1
+    A['mask'].count['D'] += 1
+    A['point'].count['END'] += len(F)   # (never raw)
+    for a in A.values():
+        a.build()
+    for k, s in (('gap', 0), ('slot', 0), ('point', 'END'), ('mask', 0)):
+        assert s in A[k].code, k
+    assert len(A['mask'].code) == (1 << planes) + 2
+    o, nbits = 0, 0
+    words = []
+    for k, s, raw in ops:
+        if k == 'raw':
+            q = [(s, raw)]
+        elif s in A[k].code:
+            q = [A[k].code[s]]
+        else:
+            q = [A[k].code['ESC'], (raw, A[k].raw)]
+        for v, l in q:
+            assert 0 <= v < 1 << l
+            o, nbits = o << l | v, nbits + l
+            while nbits >= 16:
+                nbits -= 16
+                words.append(o >> nbits)
+                o &= (1 << nbits) - 1
+    words += [o << (16 - nbits), 0, 0]
+    # tables, see struct va_codes
+    esc = {k: a.code['ESC'][1] for k, a in A.items()}
+
+    def pairs(a, val):
+        return [0 if s == 'ESC' else a.code[s][1] << 8 | val(s) & 255 for s in a.table]
+    T = []
+    q = [0 if s == 'ESC' else A['move'].code[s][1] for s in A['move'].table]
+    T += [q[i] << 8 | q[i + 1] for i in range(0, 256, 2)]
+    for s in A['move'].table:
+        v = 0 if s == 'ESC' else (s[0] * 65536 + s[1]) & 0xffffffff
+        T += [v >> 16, v & 0xffff]
+    for k in ('gap', 'slot', 'dx', 'dy'):
+        T += pairs(A[k], int)
+    T += pairs(A['mask'], lambda s: 32 if s == 'D' else s)
+    T += [0 if s == 'ESC' else (0xfff if s == 'END' else s) << 4 | A['point'].code[s][1] for s in A['point'].table]
+    T += [esc[k] for k, r, m in ALPHABETS]
+    for k, a in A.items():
+        n_ = sum(a.count.values())
+        print('  %-5s %7d symbols, %6d bytes, %.2f bits' % (k, n_, a.bits / 8, a.bits / max(1, n_)))
+    return bytes(head), words, T
 
 
-def convert(frames, rgb, planes, w, h, area, thin, time, limit=250, budget=42000, vivid=0.0, pool=map, log=None, maps=None):
-    """frames: [polygons] of planarmap.load, one per key frame, time: their
-    fields -> (F, colours per key frame, codes, streams, time)"""
+# ------------------------------------------------------------- everything
+def convert(frames, maps, rgb, planes, time, exe, come, go, log=print, **kw):
+    """frames, maps: polygons and planar maps of the pictures shown, time:
+    their fields -> ([(points, edges, new points, open planes)], [{code: colour}])"""
     import planarmap
-    ar = [area] * len(frames)
-    if maps is None:
-        maps = list(pool(planarmap.planar, [(q, w, h, a, thin) for q, a in zip(frames, ar)]))
-    seen, moves = areas_moves(frames, w, h)
-    C = Colours(seen, moves, rgb, (1 << planes) - 1, vivid=vivid)
+    ids = [[planarmap.polygon(p[2]) for p in q] for q in frames]
+    shade = [{planarmap.polygon(p[2]): np.array(rgb[p[0]], float) for p in q} for q in frames]
+    want = wanted(maps, ids, come, go)
+    area, beside = [], []
+    for t, (fc, ed, nm) in enumerate(maps):
+        a, b = {}, collections.defaultdict(set)
+        for f, g in zip(fc, want[t]):
+            if g and f[0] >= 0:
+                a[ids[t][f[0]]] = a.get(ids[t][f[0]], 0) + f[1]
+        for v in ed.values():
+            if None not in v:
+                x, y = fc[v[0]][0], fc[v[1]][0]
+                if x >= 0 and y >= 0 and x != y:
+                    b[ids[t][x]].add(ids[t][y])
+                    b[ids[t][y]].add(ids[t][x])
+        area.append(a)
+        beside.append(b)
+    C = Tracks(area, lambda k, t: shade[t][k], (1 << planes) - 1, beside, **kw)
+    E = [outlines(m, want[t], [C.of[t].get(k, -1) for k in ids[t]]) for t, m in enumerate(maps)]
+    code = codes(C.span, E, planes, exe)
+    pal = [{} for _ in frames]
+    for s, q in C.true.items():
+        if s in code:
+            for t, c in enumerate(steady(q), C.span[s][0]):
+                pal[t][code[s]] = c
+    T = track([({k: code[a] ^ code[b] for k, (a, b) in ed.items()}, m[2]) for ed, m in zip(E, maps)], time=time)
+    F = finish(T)
+    if log:
+        c = [cost(f, planes) for f in F]
+        log('%d pictures, %d colour tracks, points %.0f (%d), edges %.0f (%d), cost %.0f (%.0f)' % (
+            len(F), len(C.span), np.mean([len(f[0]) for f in F]), max(max(f[0], default=0) for f in F) + 1,
+            np.mean([len(f[1]) for f in F]), max(len(f[1]) for f in F), np.mean(c), max(c)))
+    return F, pal
+
+
+def pace(costs, time, last, limits, hold=5):
+    """The fields to show: the next one follows as soon as a plain A500 has
+    it ready.  limits: {fields per picture: cost up to which it can}"""
+    c = np.interp(range(last), time, costs)
+    out, t = [0], 0
     while True:
-        E = [slot_edges(m, a) for m, a in zip(maps, C.assign)]
-        code = choose_codes(E, (1 << planes) - 1, planes)
-        T = track([({k: code[a] ^ code[b] for k, (a, b) in ed.items()}, m[2]) for ed, m in zip(E, maps)], time=time)
-        F = finish(T, w, h)
-        # too many points for the player: less detail in these frames
-        bad = [k for k, f in enumerate(F) if len(f[0]) > limit]
-        if log:
-            log('%d key frames, %d with too many points' % (len(F), len(bad)))
-        if not bad:
-            break
-        for k in bad:
-            ar[k] *= 1.6
-        for k, m in zip(bad, pool(planarmap.planar, [(frames[k], w, h, ar[k], thin) for k in bad])):
-            maps[k] = m
-    S, st = encode(F, C.pal, code, planes, pace(F, planes, budget), time)
-    return F, C.pal, code, S, time
+        m = c[max(0, t - hold):t + hold + 1].max()
+        t += next((d for d in sorted(limits) if m <= limits[d]), max(limits) + 1)
+        if t >= last:
+            return out
+        out.append(t)
 
 
-def build(name, tag, out, first, num, den, planes, every=None, price=None, budget=42000, last=None, area=1, thin=0.25, **kw):
+def build(name, tag, out, num, den, planes, limits, last=None, **kw):
     """Converts the flight of a VISU scene, writes <out>/<tag>_anim.h.
-    A field is num/den animation frames; there is a key frame every so many
-    fields, or where it is worth its price (see plan)."""
-    import hashlib, os, pickle, subprocess, sys
+    A field is num/den animation frames; limits: see pace"""
+    import hashlib, os, pickle, subprocess
     from multiprocessing import Pool
     import planarmap, visu, gfxconv
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
     src = [os.path.join(root, x) for x in ('tools/host/vadump.c', 'tools/host/xform.c', 'src/common/visu3d.c', 'src/common/visu3d.h')]
-    h = hashlib.sha1(repr((name, first, num, den, planes, every, price, budget, last, area, thin, sorted(kw.items()))).encode())
-    for f in src + [os.path.join(here, x) for x in ('planarmap.py', 'vecanim.py')] + [os.path.join(out, tag + '_scene.h')]:
-        h.update(open(f, 'rb').read())
-    cache = os.path.join(out, tag + '_anim.' + h.hexdigest()[:12])
-    if not os.path.exists(cache):
+
+    def cached(kind, key, files, make):
+        h = hashlib.sha1(repr(key).encode())
+        for f in files:
+            h.update(open(f, 'rb').read())
+        fn = os.path.join(out, '%s_%s.%s' % (tag, kind, h.hexdigest()[:12]))
+        if not os.path.exists(fn):
+            r = make()
+            for f in os.listdir(out):
+                if f.startswith('%s_%s.' % (tag, kind)) and not f.endswith('.h'):
+                    os.remove(os.path.join(out, f))
+            with open(fn, 'wb') as f:
+                pickle.dump(r, f)
+        return pickle.load(open(fn, 'rb'))
+
+    def make_maps():
         exe = os.path.join(out, 'vadump_' + name)
         subprocess.run(['gcc', '-w', '-O2', '-DSCENE_' + name, '-I' + os.path.join(here, 'host'), '-I' + os.path.join(root, 'src/common'),
                         '-I' + out] + src[:2] + ['-o', exe], check=True)
         raw = os.path.join(out, tag + '_polys.bin')
         with open(raw, 'wb') as f:
-            subprocess.run([exe, str(first), str(num), str(den), '9999'], stdout=f, check=True)
+            subprocess.run([exe, '0', str(num), str(den), '9999'], stdout=f, check=True)
         fr = [q for t, q in planarmap.load(raw)][:last]
-        rgb = [tuple(min(255, v * 4) for v in c) for c in visu.Scene(os.path.join(root, '../MAIN/DATA', name)).palette]
         with Pool() as p:
-            pool = lambda f, a: p.map(f, a, chunksize=4)
-            maps = None
-            if every:
-                time = list(range(0, len(fr), every))
-            else:
-                maps = pool(planarmap.planar, [(q, 320, 150, area, thin) for q in fr])
-                time = plan(fr, maps, rgb, 320, 150, price)
-                maps = [maps[t] for t in time]
-            r = convert([fr[t] for t in time], rgb, planes, 320, 150, area, thin, time, budget=budget, pool=pool, log=print, maps=maps, **kw)
-        for f in os.listdir(out):
-            if f.startswith(tag + '_anim.') and not f.endswith('.h'):
-                os.remove(os.path.join(out, f))
-        pickle.dump(r, open(cache, 'wb'))
-    F, pal, code, S, time = pickle.load(open(cache, 'rb'))
-    H = gfxconv.Header(tag + '_anim.h')
-    for n, d in zip(('pal', 'edges', 'pts', 'moves'), S):
-        H.array('%s_%s' % (tag, n), bytes(d))
-    H.define('%s_KEYS' % tag.upper(), len(F))
-    H.define('%s_DURATIONS' % tag.upper(), sum(1 << d for d in set(b - a - 1 for a, b in zip(time, time[1:]))))
-    H.write(out)
-    return F, pal, code, S, time
+            return fr, p.map(planarmap.planar, [(q, W, H) for q in fr], chunksize=8)
+
+    def make():
+        fr, maps = cached('maps', (name, num, den, last), src + [os.path.join(here, 'planarmap.py'), os.path.join(out, tag + '_scene.h')], make_maps)
+        exe = os.path.join(out, 'veccode_' + name)
+        subprocess.run(['gcc', '-O3', '-w', '-o', exe, os.path.join(here, 'veccode.c'), '-lm'], check=True)
+        rgb = [tuple(min(255, v * 4) for v in c) for c in visu.Scene(os.path.join(root, '../MAIN/DATA', name)).palette]
+        time = list(range(0, len(fr), min(limits)))
+        for final in (False, True):
+            F, pal = convert([fr[t] for t in time], [maps[t] for t in time], rgb, planes, time, exe, **kw)
+            if not final:
+                time = pace([cost(f, planes) for f in F], time, len(fr), limits)
+        return F, pal, time, encode(F, pal, planes, time)
+    F, pal, time, (head, bits, tab) = cached('anim', (name, num, den, planes, limits, last, sorted(kw.items())), src + [
+        os.path.join(here, x) for x in ('planarmap.py', 'vecanim.py', 'veccode.c')] + [os.path.join(out, tag + '_scene.h')], make)
+    print('%s: %d pictures in %d fields, %d + %d bytes' % (name, len(F), time[-1], len(head), 2 * len(bits)))
+    h = gfxconv.Header(tag + '_anim.h')
+    h.array(tag + '_head', head)
+    h.array(tag + '_bits', bits, 'u16')
+    h.array(tag + '_tab', tab, 'u16')
+    h.define(tag.upper() + '_KEYS', len(F))
+    h.write(out)
+    return F, pal, time

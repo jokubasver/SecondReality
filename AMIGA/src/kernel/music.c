@@ -29,17 +29,17 @@ struct stream_hdr {
 
 volatile s16 k_mus_order, k_mus_row, k_mus_plusflags;
 volatile s32 k_mus_frame;
-/* row history: the tick each of the last 256 rows started on, so a part
+/* row history: the tick each of the last 128 rows started on, so a part
  * that starts late can tell how far the music is past its sync point */
 static u32 abs_tick;
-static struct { u8 o, r; u32 t; } rowhist[256];
+static struct { u8 o, r; u32 t; } rowhist[128];
 static u8 rowpos;
 
 s32 k_mus_ticks_since(int o, int r)
 {
     int i, p = rowpos;
-    for (i = 0; i < 256; i++) {
-        p = (p - 1) & 255;
+    for (i = 0; i < 128; i++) {
+        p = (p - 1) & 127;
         if (rowhist[p].o == o && rowhist[p].r == r && rowhist[p].t)
             return abs_tick - rowhist[p].t;
     }
@@ -307,12 +307,18 @@ again:
         set_tempo(rd16(sp));
         sp += 2;
     }
-    if (f & 0x10) {
+    if (f & 0x18) {
+        static u8 at[3];                /* order, row, plus */
+        if (f & 0x10) {
+            at[0] = *sp++;
+            at[1] = *sp++;
+            at[2] = *sp++;
+        } else
+            at[1]++;
         due->mark = 1;
-        due->order = sp[0];
-        due->row = sp[1];
-        due->plus = sp[2];
-        sp += 3;
+        due->order = at[0];
+        due->row = at[1];
+        due->plus = at[2];
     }
     if (f & 1) {
         u8 mask = *sp++;
@@ -372,7 +378,7 @@ void k_music_tick(void)
         rowhist[rowpos].o = d->order;
         rowhist[rowpos].r = d->row;
         rowhist[rowpos].t = abs_tick;
-        rowpos++;
+        rowpos = (rowpos + 1) & 127;
 #if defined(DEBUG_OVERLAY) && !defined(FPSSTAT) && !defined(V3PROF) && !defined(MUSSTALL)
         {
             extern volatile u32 k_dbg_val;

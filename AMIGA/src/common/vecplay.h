@@ -4,16 +4,16 @@
 #include "kernel.h"
 
 struct va_anim {
-    const u8 *pal, *pts, *edges, *moves;    /* streams from tools/vecanim.py */
-    s16 keys;                               /* key frames */
-    s16 durations;                          /* bit n: some last n + 1 refreshes */
+    const u8 *head;                         /* streams from tools/vecanim.py */
+    const u16 *bits, *tab;
+    s16 keys;                               /* pictures */
     s16 planes, h;
 };
 
 /* copper lists and pictures (planes interleaved, 40 bytes per row): */
 extern u8 *va_buf[3];
 extern u32 *va_cop[3];
-/* writes the colours of the next picture (16, by plane bits) into copper
+/* writes the colours of the next picture (by plane bits) into copper
  * list b */
 extern void (*va_colours)(int b, const u16 *pal);
 

@@ -118,7 +118,7 @@ static void small_ships(void)
 void part_main(void)
 {
     static const struct va_anim anim = {
-        u2a_pal, u2a_pts, u2a_edges, u2a_moves, U2A_KEYS, U2A_DURATIONS, 3, H
+        u2a_head, u2a_bits, u2a_tab, U2A_KEYS, 3, H
     };
     int i;
     /* (a copy: it stays on the screen while the next part is loaded over
